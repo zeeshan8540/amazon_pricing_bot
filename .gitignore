@@ -9,3 +9,5 @@ __pycache__/
 chrome_debug_profile/
 chrome_temp/
 chrome_business_profile/
+native_host/build/
+native_host/bin/
