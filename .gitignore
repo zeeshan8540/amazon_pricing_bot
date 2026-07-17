@@ -1,0 +1,11 @@
+.env
+credentials.json
+state/run_state.json
+logs/
+__pycache__/
+*.pyc
+.idea/
+.vscode/
+chrome_debug_profile/
+chrome_temp/
+chrome_business_profile/

@@ -1,0 +1,10 @@
+selenium>=4.20.0
+gspread>=6.0.0
+google-auth>=2.29.0
+python-dotenv>=1.0.1
+requests>=2.31.0
+urllib3>=2.0.0
+gologin>=2026.6.24
+psutil>=5.9.0
+webdriver_manager>=4.0.0
+sentry-sdk>=2.0.0

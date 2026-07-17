@@ -1,0 +1,9 @@
+{
+  "name": "com.mega.seller_bridge",
+  "description": "Local native bridge for the Seller Central repricer extension",
+  "path": "C:\\Users\\Zeeshan\\Desktop\\Bot\\native_host\\bin\\seller_native_host.exe",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://plhipnimdkkoinebmjlecfoegnbljikg/"
+  ]
+}

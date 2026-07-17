@@ -1,0 +1,304 @@
+(async () => {
+  const job = globalThis.__amazonBusinessBridgeJob;
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const visible = (element) => Boolean(element && element.getClientRects().length);
+  const compact = (value) => String(value || "").replace(/\s+/g, " ").trim();
+
+  function cleanPrice(value) {
+    const match = compact(value).match(/(?:US\$|\$)?\s*(\d[\d,]*(?:\.\d{1,2})?)/);
+    return match ? Number(match[1].replaceAll(",", "")) : 0;
+  }
+
+  function cleanSeller(value) {
+    let seller = compact(value) || "";
+    const soldByMatch = seller.match(/sold\s+by\s*:?[\s-]*(.+)/i);
+    if (soldByMatch) seller = soldByMatch[1].trim();
+    seller = seller.split(/\s+(?:ships from|fulfilled by|returns|payment|condition)\b/i)[0].trim();
+    if (seller.includes("(")) seller = seller.split("(")[0].trim();
+    seller = seller.replace(/\.$/, "").trim();
+    if (/^(amazon(?:\.com)?|amazon services)$/i.test(seller)) return "Amazon";
+    return seller;
+  }
+
+  function sellerFromSoldByText(value) {
+    const raw = String(value || "").replace(/\r/g, "");
+    const lineMatch = raw.match(/sold\s+by\s*:?[ \t]*\n?[ \t]*([^\n|]+)/i);
+    return lineMatch ? cleanSeller(lineMatch[1]) : "";
+  }
+
+  function firstVisible(selectors, root = document) {
+    for (const selector of selectors) {
+      const found = [...root.querySelectorAll(selector)].find(visible);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  function activePrice(root = document) {
+    const selectors = [
+      "#price_inside_buybox", "#newBuyBoxPrice",
+      "#corePrice_desktop .a-price .a-offscreen",
+      "#corePrice_feature_div .a-price .a-offscreen",
+      "#apex_desktop .a-price .a-offscreen",
+      ".a-price .a-offscreen", ".a-color-price",
+    ];
+    for (const selector of selectors) {
+      for (const element of root.querySelectorAll(selector)) {
+        const value = cleanPrice(element.textContent);
+        if (value > 0) return value;
+      }
+    }
+    return 0;
+  }
+
+  function activeSeller(root = document) {
+    const directSeller = firstVisible([
+      "#aod-offer-soldBy a[href*='seller']",
+      "#aod-offer-soldBy a",
+      "[id*='aod-offer-soldBy'] a",
+      "a[id*='sellerProfileTriggerId']", "#sellerProfileTriggerId",
+      "a[href*='/sp?seller=']",
+      "#merchant-info a[href*='seller']", "#merchant-info a",
+      "#tabular-buybox [data-behavior='delivery-options-merchant-name']",
+      "#tabular-buybox-container .tabular-buybox-text",
+    ], root);
+    const directName = cleanSeller(
+      directSeller?.innerText || directSeller?.textContent
+    );
+    if (directName) return directName;
+
+    const sellerContainers = [
+      "#aod-offer-soldBy", "[id*='aod-offer-soldBy']",
+      "#merchant-info", "[data-csa-c-content-id='merchant-info']",
+      "#tabular-buybox", "#tabular-buybox-container",
+      "[id*='soldBy']", "[class*='soldBy']",
+    ];
+    for (const selector of sellerContainers) {
+      for (const element of root.querySelectorAll(selector)) {
+        const name = sellerFromSoldByText(
+          element.innerText || element.textContent
+        );
+        if (name) return name;
+      }
+    }
+
+    // Some Amazon layouts keep the merchant only in embedded state JSON.
+    for (const script of root.querySelectorAll("script")) {
+      const source = script.textContent || "";
+      for (const pattern of [
+        /"sellerDisplayName"\s*:\s*"([^"]+)"/i,
+        /"merchantName"\s*:\s*"([^"]+)"/i,
+        /"sellerName"\s*:\s*"([^"]+)"/i,
+      ]) {
+        const match = source.match(pattern);
+        const name = cleanSeller(match?.[1]);
+        if (name) return name;
+      }
+    }
+
+    const scopedText = String(root.innerText || root.textContent || "");
+    if (/sold\s+by\s+(?:amazon(?:\.com)?)/i.test(scopedText)) return "Amazon";
+    return "Unknown Seller";
+  }
+
+  function setNativeValue(element, value) {
+    const prototype = element instanceof HTMLSelectElement
+      ? HTMLSelectElement.prototype
+      : HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(prototype, "value")?.set;
+    if (setter) setter.call(element, String(value));
+    else element.value = String(value);
+    element.dispatchEvent(new Event("input", {bubbles: true}));
+    element.dispatchEvent(new Event("change", {bubbles: true}));
+  }
+
+  async function enterQuantity(element, qty) {
+    element.scrollIntoView({block: "center", inline: "center"});
+    element.click();
+    element.focus();
+    // The background debugger performs Ctrl+A, Backspace, types this quantity,
+    // and presses Enter using real browser-level key events every time.
+    document.documentElement.setAttribute(
+      "data-amazon-quantity-enter",
+      String(qty)
+    );
+    // The browser-level keypress is asynchronous. Amazon updates the offers
+    // panel in place, so do not refresh or wait for a navigation response.
+    await sleep(3000);
+  }
+
+  async function ensureLocation(zipCode) {
+    const location = document.querySelector("#glow-ingress-line2");
+    if (compact(location?.textContent).includes(zipCode)) return true;
+    const trigger = document.querySelector("#nav-global-location-slot, #glow-ingress-block");
+    if (!trigger) return false;
+    trigger.click();
+    for (let i = 0; i < 20; i += 1) {
+      await sleep(250);
+      const input = document.querySelector("#GLUXZipUpdateInput");
+      if (!input) continue;
+      setNativeValue(input, zipCode);
+      const apply = document.querySelector("#GLUXZipUpdate");
+      if (!apply) return false;
+      apply.click();
+      await sleep(3500);
+      const done = firstVisible([
+        "#GLUXConfirmClose", ".a-popover-footer .a-button-input",
+        ".a-popover-footer input[type='submit']",
+      ]);
+      if (done) {
+        done.click();
+        await sleep(1500);
+      }
+      return true;
+    }
+    return false;
+  }
+
+  function authStatus() {
+    const title = document.title.toLowerCase();
+    const body = compact(document.body?.innerText).toLowerCase();
+    if (title.includes("captcha") || title.includes("robot check") || body.includes("type the characters")) return "CAPTCHA";
+    if (title.includes("sign in") || title.includes("signin") || body.includes("enter your email")) return "LOGIN";
+    if (title.includes("sorry! we couldn't find that page") || body.includes("page not found")) return "NOT_FOUND";
+    return "OK";
+  }
+
+  function addRange(ranges, qty, price, seller) {
+    if (!(price > 0)) return false;
+    const current = ranges[ranges.length - 1];
+    if (Math.abs(current.price - price) < 0.001 && current.seller === seller) {
+      current.end_qty = qty;
+      return false;
+    } else {
+      ranges.push({start_qty: qty, end_qty: qty, price, seller});
+      return true;
+    }
+  }
+
+  try {
+    if (!job || !job.asin) throw new Error("Missing bridge job");
+    await sleep(1200);
+    if (!await ensureLocation(job.zip_code || "77713")) {
+      return {status: "FAILED", error_msg: "Could not set Amazon delivery ZIP code"};
+    }
+    const blocked = authStatus();
+    if (blocked !== "OK") {
+      return {status: blocked, error_msg: `Verification block: ${blocked}`};
+    }
+
+    const testQtys = Array.from({length: 29}, (_unused, index) => index + 2);
+    let basePrice = 0;
+    let baseSeller = "Amazon";
+    let ranges = [];
+    let observations = [];
+
+    const offerTrigger = firstVisible([
+      "a[href*='buyingOptions']", "#buybox-seeAllBuyingOffer",
+      "#buybox-seeAllBuyingOffer-announce", "#olpLinkWidget_feature_div a",
+      "a[href*='olp']",
+    ]);
+    if (offerTrigger) {
+      offerTrigger.scrollIntoView({block: "center"});
+      offerTrigger.click();
+      for (let i = 0; i < 20 && !visible(document.querySelector("#aod-offer-list")); i += 1) {
+        await sleep(250);
+      }
+    }
+
+    const sidePanel = visible(document.querySelector("#aod-offer-list"));
+    if (sidePanel) {
+      let firstOffer = document.querySelector("#aod-pinned-offer, #aod-offer");
+      if (!firstOffer) return {status: "FAILED", error_msg: "Empty offers panel"};
+      basePrice = activePrice(firstOffer);
+      baseSeller = activeSeller(firstOffer);
+      if (!(basePrice > 0)) return {status: "FAILED", error_msg: "Base price not found in offers panel"};
+      ranges = [{start_qty: 1, end_qty: 1, price: basePrice, seller: baseSeller}];
+      observations = [{qty: 1, price: basePrice, seller: baseSeller}];
+
+      for (const qty of testQtys) {
+        if (ranges.length >= 5) break;
+        const input = document.querySelector("#aod-qty-selector");
+        if (!input) break;
+        await enterQuantity(input, qty);
+        firstOffer = document.querySelector("#aod-pinned-offer, #aod-offer");
+        if (firstOffer) {
+          const price = activePrice(firstOffer);
+          const seller = activeSeller(firstOffer);
+          if (price > 0) observations.push({qty, price, seller});
+          addRange(ranges, qty, price, seller);
+        }
+      }
+      const input = document.querySelector("#aod-qty-selector");
+      if (input) await enterQuantity(input, 1);
+    } else {
+      basePrice = activePrice();
+      baseSeller = activeSeller();
+      if (!(basePrice > 0)) return {status: "FAILED", error_msg: "Base price not found"};
+      ranges = [{start_qty: 1, end_qty: 1, price: basePrice, seller: baseSeller}];
+      observations = [{qty: 1, price: basePrice, seller: baseSeller}];
+
+      const select = document.querySelector("#quantity");
+      let quantities = testQtys;
+      if (select) {
+        const options = [...select.options]
+          .map((option) => Number(option.value))
+          .filter((qty) => Number.isInteger(qty) && qty > 1 && qty <= 30);
+        if (options.length) quantities = options;
+      }
+
+      for (const qty of quantities) {
+        if (ranges.length >= 5) break;
+        const input = firstVisible([
+          "input[id*='quantityTextInput']",
+          "input.quantity-text-input-with-label",
+          "input[name*='quantity']",
+        ]);
+        if (input) await enterQuantity(input, qty);
+        else if (select) {
+          setNativeValue(select, qty);
+          await sleep(2200);
+        } else break;
+        const price = activePrice();
+        const seller = activeSeller();
+        if (price > 0) observations.push({qty, price, seller});
+        addRange(ranges, qty, price, seller);
+      }
+      const input = firstVisible([
+        "input[id*='quantityTextInput']",
+        "input.quantity-text-input-with-label",
+        "input[name*='quantity']",
+      ]);
+      if (input) await enterQuantity(input, 1);
+      else if (select) setNativeValue(select, 1);
+    }
+
+    const b2bTiers = ranges.slice(1, 6).map((range, index) => {
+      const isLast = index === ranges.slice(1, 6).length - 1;
+      const scanReachedThirty = observations.at(-1)?.qty === 30;
+      const qtyText = range.start_qty === range.end_qty
+        ? (isLast && scanReachedThirty ? `${range.start_qty}++` : String(range.start_qty))
+        : (isLast && scanReachedThirty ? `${range.start_qty}++` : `${range.start_qty}-${range.end_qty}`);
+      return {
+        qty: range.start_qty,
+        price: range.price,
+        desc: `QTY ${qtyText} | $${range.price.toFixed(2)} | ${range.seller}`,
+      };
+    });
+    return {
+      status: "SUCCESS",
+      asin: job.asin,
+      price: basePrice,
+      seller: baseSeller,
+      b2b_tiers: b2bTiers,
+      observations,
+      scan_complete: observations.at(-1)?.qty === 30,
+      error_msg: "",
+    };
+  } catch (error) {
+    return {
+      status: "FAILED",
+      error_msg: String(error && error.message ? error.message : error),
+    };
+  }
+})();

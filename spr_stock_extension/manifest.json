@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "SPR Stock Bridge",
+  "version": "1.0.3",
+  "description": "Reads exact-item total stock from the logged-in SPR Advantage profile.",
+  "permissions": ["alarms", "scripting", "storage", "tabs"],
+  "host_permissions": [
+    "https://www.spradvantage.com/*",
+    "http://127.0.0.1:8767/*"
+  ],
+  "background": {"service_worker": "background.js"},
+  "action": {
+    "default_title": "SPR Stock Bridge",
+    "default_popup": "popup.html"
+  }
+}

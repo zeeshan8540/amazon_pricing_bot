@@ -1,0 +1,205 @@
+import logging
+import re
+from gspread.exceptions import APIError
+from config.constants import (
+    END_WRITE_COL,
+    PRICING_INPUT_END_COL,
+    PRICING_INPUT_START_COL,
+    STOCK_STATUS_COL,
+    SOURCE_WEIGHT_COL,
+    BASE_PRICE_COL,
+    SOURCE_COST_COL,
+    START_WRITE_COL,
+    TIER_WRITE_END_COL,
+    TIER_WRITE_START_COL,
+)
+from core.sheets.column_map import output_data_to_row_updates
+from typing import Dict, Any, List
+
+logger = logging.getLogger("bot.sheets_writer")
+
+class SheetsWriter:
+    def __init__(self, sheets_client):
+        self.sheets_client = sheets_client
+        self.sheet = sheets_client.sheet
+
+    def _validate_range(
+        self,
+        range_name: str,
+        allowed_start: str = START_WRITE_COL,
+        allowed_end: str = END_WRITE_COL,
+    ):
+        """
+        Hard-assert that a single-row write exactly matches its allowlisted range.
+        """
+        cell_range = range_name.strip().rsplit("!", 1)[-1]
+        match = re.fullmatch(
+            r"([A-Za-z]+)([1-9]\d*):([A-Za-z]+)([1-9]\d*)",
+            cell_range,
+        )
+        if not match:
+            raise ValueError(f"Invalid A1 range: {range_name}")
+
+        start_col, start_row, end_col, end_row = match.groups()
+        start_col, end_col = start_col.upper(), end_col.upper()
+        if start_row != end_row:
+            raise PermissionError("Bot writes must be limited to one row at a time.")
+        if start_col != allowed_start or end_col != allowed_end:
+            raise PermissionError(
+                f"PROTECTION VIOLATION: Attempted to write to columns {start_col}:{end_col}. "
+                f"This operation is restricted to {allowed_start}:{allowed_end}."
+            )
+
+    def write_pricing_inputs(self, row_idx: int, qty: int, target_price: float):
+        """
+        Writes the quantity to Col X (QTY) and the target price to Col Y (Dis Unit Price)
+        to trigger Google Sheets live formula recalculations.
+        """
+        try:
+            logger.info(f"Writing pricing inputs to row {row_idx}: Qty={qty}, TargetPrice={target_price:.2f}")
+            range_name = f"{PRICING_INPUT_START_COL}{row_idx}:{PRICING_INPUT_END_COL}{row_idx}"
+            self._validate_range(
+                range_name, PRICING_INPUT_START_COL, PRICING_INPUT_END_COL
+            )
+            # One API call prevents formulas from observing a half-updated pair.
+            self.sheet.update(range_name, [[qty, target_price]])
+        except Exception as e:
+            logger.error(f"Failed to write pricing inputs for row {row_idx}: {e}")
+            raise
+
+    def write_stock_status(self, row_idx: int, status: str):
+        """Write only the authorized stock-status cell in column I."""
+        value = str(status or "").strip()
+        if value.casefold() not in ("", "out of stock"):
+            raise ValueError("Stock status may only be blank or 'out of stock'")
+        range_name = f"{STOCK_STATUS_COL}{row_idx}:{STOCK_STATUS_COL}{row_idx}"
+        self._validate_range(range_name, STOCK_STATUS_COL, STOCK_STATUS_COL)
+        logger.info("Writing stock status to row %s: %r", row_idx, value)
+        self.sheet.update(range_name, [[value]])
+
+    def write_source_metrics(self, row_idx: int, weight_lbs: float, cost: float):
+        """Write SPR-derived pack weight to M and pack cost to R only."""
+        if weight_lbs < 0 or cost <= 0:
+            raise ValueError("Source weight/cost values are invalid")
+        weight_range = f"{SOURCE_WEIGHT_COL}{row_idx}:{SOURCE_WEIGHT_COL}{row_idx}"
+        cost_range = f"{SOURCE_COST_COL}{row_idx}:{SOURCE_COST_COL}{row_idx}"
+        self._validate_range(weight_range, SOURCE_WEIGHT_COL, SOURCE_WEIGHT_COL)
+        self._validate_range(cost_range, SOURCE_COST_COL, SOURCE_COST_COL)
+        logger.info(
+            "Writing SPR metrics to row %s: Weight=%.4f LB, Cost=$%.2f",
+            row_idx, weight_lbs, cost,
+        )
+        self.sheet.update(weight_range, [[round(float(weight_lbs), 4)]])
+        self.sheet.update(cost_range, [[round(float(cost), 2)]])
+
+    def write_base_price(self, row_idx: int, price: float):
+        """Write the ROI-tested base price to column N only."""
+        if price <= 0:
+            raise ValueError("Base price must be positive")
+        range_name = f"{BASE_PRICE_COL}{row_idx}:{BASE_PRICE_COL}{row_idx}"
+        self._validate_range(range_name, BASE_PRICE_COL, BASE_PRICE_COL)
+        logger.info("Writing base price to row %s: $%.2f", row_idx, price)
+        self.sheet.update(range_name, [[round(float(price), 2)]])
+
+    def write_b2b_tiers(self, row_idx: int, tiers_data: List[Dict[str, Any]]):
+        """
+        Writes up to 5 collected offers (base first, then quantity tiers) and
+        their sheet-calculated ROIs to the visible AI:BB blocks.
+        """
+        # Ensure we have exactly 5 tiers to write
+        temp_tiers = list(tiers_data)
+        while len(temp_tiers) < 5:
+            temp_tiers.append({"qty": "", "price": "", "roi_pct": "", "desc": ""})
+            
+        row_values = []
+        # Tier 1
+        row_values.extend([temp_tiers[0]["desc"], temp_tiers[0]["qty"], temp_tiers[0]["price"], f"{temp_tiers[0]['roi_pct']:.2f}%" if isinstance(temp_tiers[0]['roi_pct'], (int, float)) else ""])
+        # Tier 2
+        row_values.extend([temp_tiers[1]["desc"], temp_tiers[1]["qty"], temp_tiers[1]["price"], f"{temp_tiers[1]['roi_pct']:.2f}%" if isinstance(temp_tiers[1]['roi_pct'], (int, float)) else ""])
+        # Tier 3
+        row_values.extend([temp_tiers[2]["desc"], temp_tiers[2]["qty"], temp_tiers[2]["price"], f"{temp_tiers[2]['roi_pct']:.2f}%" if isinstance(temp_tiers[2]['roi_pct'], (int, float)) else ""])
+        # Tier 4
+        row_values.extend([temp_tiers[3]["desc"], temp_tiers[3]["qty"], temp_tiers[3]["price"], f"{temp_tiers[3]['roi_pct']:.2f}%" if isinstance(temp_tiers[3]['roi_pct'], (int, float)) else ""])
+        # Tier 5
+        row_values.extend([temp_tiers[4]["desc"], temp_tiers[4]["qty"], temp_tiers[4]["price"], f"{temp_tiers[4]['roi_pct']:.2f}%" if isinstance(temp_tiers[4]['roi_pct'], (int, float)) else ""])
+        
+        # Convert any float/int to formatted string/formula for safety
+        formatted_values = []
+        for v in row_values:
+            if isinstance(v, float):
+                formatted_values.append(round(v, 2))
+            elif isinstance(v, int):
+                formatted_values.append(v)
+            else:
+                formatted_values.append(str(v))
+                
+        range_name = f"{TIER_WRITE_START_COL}{row_idx}:{TIER_WRITE_END_COL}{row_idx}"
+        try:
+            self._validate_range(
+                range_name, TIER_WRITE_START_COL, TIER_WRITE_END_COL
+            )
+            populated = min(len(tiers_data), 5)
+            logger.info(
+                f"Writing {populated} collected offer tier(s) to row {row_idx} "
+                f"(range: {range_name})..."
+            )
+            self.sheet.update(range_name, [formatted_values])
+            logger.info(f"Successfully updated collected offers for row {row_idx}")
+        except Exception as e:
+            logger.error(f"Failed to write B2B tiers for row {row_idx}: {e}")
+            raise
+
+    def write_row_results(self, row_idx: int, output_data: Dict[str, Any]):
+        """
+        Writes bot logging outputs for a single row to BH:BX.
+        """
+        range_name = f"{START_WRITE_COL}{row_idx}:{END_WRITE_COL}{row_idx}"
+        
+        # Enforce range safety checks
+        self._validate_range(range_name)
+        
+        row_values = output_data_to_row_updates(output_data)
+        
+        try:
+            logger.info(f"Writing log results to row {row_idx} (range: {range_name})...")
+            self.sheet.update(range_name, [row_values])
+            logger.info(f"Successfully updated row {row_idx} logs")
+        except APIError as e:
+            logger.error(f"Google Sheets API Error writing row {row_idx}: {e}")
+            raise
+        except Exception as e:
+            logger.error(f"Unexpected error writing row {row_idx}: {e}")
+            raise
+
+    def batch_write_rows(self, updates: List[Dict[str, Any]]):
+        """
+        Performs batched writes for multiple rows to minimize API calls.
+        """
+        if not updates:
+            return
+
+        batch_data = []
+        for update in updates:
+            row_idx = update["row_idx"]
+            output_data = update["output_data"]
+            range_name = f"{START_WRITE_COL}{row_idx}:{END_WRITE_COL}{row_idx}"
+            
+            # Enforce range safety checks
+            self._validate_range(range_name)
+            
+            row_values = output_data_to_row_updates(output_data)
+            batch_data.append({
+                'range': range_name,
+                'values': [row_values]
+            })
+
+        try:
+            logger.info(f"Performing batch update for {len(updates)} rows...")
+            self.sheet.batch_update(batch_data)
+            logger.info("Batch update completed successfully.")
+        except APIError as e:
+            logger.error(f"Google Sheets API Error during batch update: {e}")
+            raise
+        except Exception as e:
+            logger.error(f"Unexpected error during batch update: {e}")
+            raise

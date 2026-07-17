@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "Seller Central Local Bridge",
+  "version": "2.1.1",
+  "description": "Applies verified Seller Central pricing updates from the local repricer.",
+  "permissions": ["alarms", "nativeMessaging", "scripting", "storage", "tabs"],
+  "host_permissions": [
+    "https://sellercentral.amazon.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://sellercentral.amazon.com/*"],
+      "js": ["heartbeat.js"],
+      "run_at": "document_start"
+    }
+  ],
+  "action": {
+    "default_title": "Seller Central Local Bridge",
+    "default_popup": "popup.html"
+  }
+}
