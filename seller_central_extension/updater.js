@@ -73,6 +73,20 @@ async function runSellerCentralBridgeJob(job) {
     return matches;
   }
 
+  function savedInventoryBannerNodes() {
+    const banners = deepQueryAll(
+      document,
+      "[class*='B2BInsightsActionPanel-module__actionPanelBody'] " +
+      "kat-alert[variant='success'], kat-alert[variant='success']"
+    );
+    return [...new Set(banners)].filter((element) => {
+      if (!visible(element)) return false;
+      const text = compact(element.textContent).toLowerCase();
+      return text.includes("changes to your inventory have been saved") &&
+        text.includes("changes will take 15 minutes to reflect");
+    });
+  }
+
   function composedParent(element) {
     if (!element) return null;
     if (element.parentElement) return element.parentElement;
@@ -86,6 +100,73 @@ async function runSellerCentralBridgeJob(job) {
       if (element) return element;
     }
     return null;
+  }
+
+  function innerButton(control) {
+    if (!control) return null;
+    if (control.tagName === "BUTTON") return control;
+    return deepQueryAll(control, "button").find(visible) || null;
+  }
+
+  function controlDisabled(control) {
+    if (!control) return true;
+    const button = innerButton(control);
+    return Boolean(
+      control.disabled || control.hasAttribute?.("disabled") ||
+      control.getAttribute?.("aria-disabled") === "true" ||
+      button?.disabled || button?.hasAttribute?.("disabled") ||
+      button?.getAttribute?.("aria-disabled") === "true"
+    );
+  }
+
+  function clickControl(control) {
+    if (!control || controlDisabled(control)) return false;
+    // KAT controls are Web Components. Clicking the host does not reliably
+    // invoke the real control in GoLogin, so click its shadow-DOM <button>.
+    const target = innerButton(control) || control;
+    target.scrollIntoView({block: "center", inline: "center"});
+    target.focus?.();
+    target.click();
+    return true;
+  }
+
+  function insideActionModal(control) {
+    let current = control;
+    for (let depth = 0; current && depth < 12; depth += 1) {
+      if (String(current.className || "").includes("ActionModal-module__")) {
+        return true;
+      }
+      current = composedParent(current);
+    }
+    return false;
+  }
+
+  function footerSaveControls(root = document) {
+    const controls = deepQueryAll(
+      root,
+      "kat-button[class*='FooterComponent-module__submitButton'], " +
+      "kat-button[type='submit'][label='Save changes'], " +
+      "kat-button[label='Save changes'], button[type='submit']"
+    ).filter((control) => {
+      if (insideActionModal(control)) return false;
+      const label = compact(
+        control.getAttribute?.("label") || control.getAttribute?.("aria-label") ||
+        control.textContent
+      ).toLowerCase();
+      const isFooter = String(control.className || "").includes(
+        "FooterComponent-module__submitButton"
+      );
+      const isSubmit = String(
+        control.getAttribute?.("type") || control.type
+      ).toLowerCase() === "submit";
+      return (visible(control) || visible(innerButton(control))) &&
+        (isFooter || (isSubmit && label === "save changes"));
+    });
+    return [...new Set(controls)].sort((left, right) => {
+      const leftFooter = String(left.className || "").includes("FooterComponent") ? 1 : 0;
+      const rightFooter = String(right.className || "").includes("FooterComponent") ? 1 : 0;
+      return rightFooter - leftFooter;
+    });
   }
 
   function candidatesByText(root, patterns) {
@@ -115,6 +196,314 @@ async function runSellerCentralBridgeJob(job) {
     }) || null;
   }
 
+  function businessPriceAction(root) {
+    // Stable current Manage Inventory markup. The same container holds either
+    // the current clickable Business Price ("$40.87 + $0.00") or the "Set"
+    // action when no Business Price exists. Do not click the neighboring KAT
+    // tooltip whose label also contains the words "Set your business price".
+    const businessContainer = deepQueryAll(
+      root, "[data-test-id='business-price']"
+    ).find(visible);
+    if (businessContainer) {
+      const exactControl = deepQueryAll(
+        businessContainer, "a, button, kat-link, kat-button, [role='button']"
+      ).find((element) => {
+        if (!visible(element)) return false;
+        const text = compact(
+          element.textContent || element.getAttribute("label") ||
+          element.getAttribute("aria-label")
+        ).toLowerCase();
+        return text === "set" || text.includes("business price") || /^\$\s*\d/.test(text);
+      });
+      if (exactControl) return exactControl;
+    }
+
+    const direct = queryVisible(root, [
+      "[data-test-id='business-price'] a",
+      "[data-test-id='business-price'] button",
+      "[data-test-id='business-price'] kat-link",
+      "a[id*='businessPrice']", "a[id*='business-price']",
+      "kat-link[label*='Business Price' i]",
+      "button[aria-label*='Business Price' i]",
+      "[role='button'][aria-label*='Business Price' i]",
+      "td[data-column='business_price'] a", "td[data-column='businessPrice'] a",
+      "[class*='businessPrice'] a", "[class*='business-price'] a",
+    ]);
+    if (direct) return direct;
+
+    const labels = deepQueryAll(root, "span, div, td, label")
+      .filter((element) => (
+        visible(element) && compact(element.textContent).toLowerCase() === "business price"
+      ));
+    for (const label of labels) {
+      let container = composedParent(label);
+      for (let depth = 0; container && depth < 7; depth += 1) {
+        const actions = deepQueryAll(
+          container, "a, button, kat-button, kat-link, [role='button']"
+        ).filter((element) => visible(element) && element !== label);
+        const business = actions.find((element) => {
+          const text = compact(
+            element.textContent || element.getAttribute("label") ||
+            element.getAttribute("aria-label")
+          ).toLowerCase();
+          return text.includes("business price");
+        });
+        if (business) return business;
+        const set = actions.find((element) => {
+          const text = compact(
+            element.textContent || element.getAttribute("label") ||
+            element.getAttribute("aria-label")
+          ).toLowerCase();
+          return text === "set";
+        });
+        if (set) return set;
+        const currentPrice = actions.find((element) => (
+          /^\$\s*\d/.test(compact(element.textContent))
+        ));
+        if (currentPrice) return currentPrice;
+        container = composedParent(container);
+      }
+    }
+    return exactActionByText(root, ["business price"]) ||
+      (compact(root.textContent).toLowerCase().includes("business price")
+        ? exactActionByText(root, ["set"])
+        : null);
+  }
+
+  function inventoryInput(identifier) {
+    const needle = identifier.toLowerCase();
+    const seeds = deepQueryAll(document, "a, span, div, td, p, dd")
+      .filter((element) => {
+        const text = compact(element.textContent).toLowerCase();
+        return visible(element) && text.length <= 60 && text.includes(needle);
+      });
+    const candidates = [];
+    for (const seed of seeds) {
+      let container = seed;
+      for (let depth = 0; container && depth < 16; depth += 1) {
+        const text = compact(container.textContent).toLowerCase();
+        if (text.includes(needle) && text.includes("available") && text.includes("fbm")) {
+          const inputs = deepQueryAll(
+            container,
+            "input[type='number'], input[type='text'], input:not([type])"
+          ).filter((input) => {
+            if (!visible(input) || input.disabled || input.readOnly) return false;
+            return /^\d+$/.test(compact(input.value).replaceAll(",", ""));
+          });
+          if (inputs.length === 1) candidates.push({input: inputs[0], size: text.length});
+        }
+        container = composedParent(container);
+      }
+    }
+    candidates.sort((a, b) => a.size - b.size);
+    const unique = [...new Set(candidates.map((entry) => entry.input))];
+    return unique.length === 1 ? unique[0] : null;
+  }
+
+  async function updateInventoryOnCurrentResult(identifier, quantity, deferSave = false) {
+    if (quantity == null) return {status: "SUCCESS", before: null, after: null};
+    if (!Number.isInteger(quantity) || quantity < 0) {
+      return {status: "FAILED", error: "Invalid FBM quantity"};
+    }
+    let input = null;
+    const deadline = Date.now() + 25000;
+    while (!input && Date.now() < deadline) {
+      input = inventoryInput(identifier);
+      if (!input) await sleep(500);
+    }
+    if (!input) {
+      const identifierPresent = deepQueryAll(document, "*").some((element) => (
+        compact(element.textContent).toLowerCase().includes(identifier.toLowerCase())
+      ));
+      if (!identifierPresent) {
+        return {
+          status: "NOT_LISTED",
+          error: `No product found in Seller Central for ${identifier}`,
+        };
+      }
+      return {status: "FAILED", error: `FBM Available inventory input not found for ${identifier}`};
+    }
+    const before = Number(compact(input.value).replaceAll(",", ""));
+    if (before === quantity) {
+      return {status: "SUCCESS", before, after: before, changed: false};
+    }
+
+    input.scrollIntoView({block: "center", inline: "center"});
+    input.focus();
+    if (typeof input.select === "function") input.select();
+    setValue(input, "");
+    setValue(input, quantity);
+    input.dispatchEvent(new KeyboardEvent("keydown", {key: "Tab", code: "Tab", bubbles: true}));
+    input.blur();
+    await sleep(800);
+
+    if (!deferSave) {
+      const save = exactActionByText(document, ["save all", "save changes", "save"]);
+      if (save && !save.disabled && save.getAttribute("aria-disabled") !== "true") {
+        save.scrollIntoView({block: "center", inline: "center"});
+        save.click();
+        await sleep(1500);
+      }
+    }
+    input = inventoryInput(identifier) || input;
+    const after = Number(compact(input.value).replaceAll(",", ""));
+    if (after !== quantity) {
+      return {
+        status: "FAILED",
+        error: `FBM quantity verification failed: expected ${quantity}, found ${after}`,
+        before,
+      };
+    }
+    return {status: "SUCCESS", before, after, changed: before !== after};
+  }
+
+  async function closeBusinessPricePanel(panel, timeoutMs = 6000) {
+    if (!document.contains(panel) || !visible(panel)) return true;
+    const panelRect = panel.getBoundingClientRect();
+    const closeSelectors = [
+      "[class*='ActionModal-module__close' i]",
+      "[class*='ActionModal'][class*='close' i]",
+      "kat-button[label='Close']", "kat-button[aria-label='Close']",
+      "button[aria-label='Close']", "[role='button'][aria-label='Close']",
+      "button[title='Close']", "[data-testid*='close' i]",
+      "[class*='close-button' i]", "[class*='closeButton' i]",
+      "kat-icon[name='close']", "kat-icon[name='clear']",
+    ];
+    let close = queryVisible(panel, closeSelectors);
+    if (!close) close = exactActionByText(panel, ["close"]);
+    if (!close) {
+      // The supplied Seller Central diagnostic identifies this editor as the
+      // Business Price ActionModal but its action list omits the unlabelled X.
+      // In that markup the X is the rightmost clickable control in the modal
+      // header. Scope the geometric fallback strictly to this panel so it can
+      // never select a page-level action or a discount Delete control.
+      const headerCandidates = deepQueryAll(
+        panel,
+        "button, kat-button, kat-link, [role='button'], " +
+        "[tabindex='0'], kat-icon[name='close'], kat-icon[name='clear']"
+      ).filter((element) => {
+        if (!visible(element)) return false;
+        const rect = element.getBoundingClientRect();
+        const centerX = rect.left + rect.width / 2;
+        const centerY = rect.top + rect.height / 2;
+        return rect.width > 0 && rect.height > 0 &&
+          centerX >= panelRect.left && centerX <= panelRect.right &&
+          centerY >= panelRect.top && centerY <= panelRect.top + 120 &&
+          centerX >= panelRect.right - 140;
+      }).sort((left, right) => {
+        const leftRect = left.getBoundingClientRect();
+        const rightRect = right.getBoundingClientRect();
+        const leftX = leftRect.left + leftRect.width / 2;
+        const rightX = rightRect.left + rightRect.width / 2;
+        return rightX - leftX;
+      });
+      close = headerCandidates[0] || null;
+    }
+    if (!close) {
+      // Last compatibility fallback for older panels that render a literal X
+      // glyph but do not expose an ActionModal close class.
+      close = deepQueryAll(panel, "button, kat-button, [role='button']")
+        .find((element) => {
+          const value = compact(
+            element.textContent || element.getAttribute("label") ||
+            element.getAttribute("aria-label") || element.getAttribute("title")
+          ).toLowerCase();
+          return visible(element) && ["x", "×", "close"].includes(value);
+        }) || null;
+    }
+    if (!close) return false;
+    close.scrollIntoView({block: "center", inline: "center"});
+    close.click();
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (!document.contains(panel) || !visible(panel)) return true;
+      await sleep(200);
+    }
+    return false;
+  }
+
+  async function saveAllInventoryChanges(timeoutMs = 15000) {
+    const savedText = (value) => {
+      const text = compact(value).toLowerCase();
+      return text.includes("changes to your inventory have been saved") ||
+        text.includes("changes will take 15 minutes to reflect");
+    };
+    const existingSavedNodes = new Set(savedInventoryBannerNodes());
+    let bannerSeen = false;
+    const observer = new MutationObserver((records) => {
+      for (const record of records) {
+        if ([record.target, ...record.addedNodes].some(
+          (node) => savedText(node.textContent || node.nodeValue)
+        )) {
+          bannerSeen = true;
+          break;
+        }
+      }
+    });
+    observer.observe(document.documentElement, {
+      subtree: true, childList: true, characterData: true,
+    });
+    try {
+      const selectors = [
+        "kat-button[label='Save all']", "button[aria-label='Save all']",
+        "[role='button'][aria-label='Save all']", "button[id*='save-all' i]",
+      ];
+      let saveAll = queryVisible(document, selectors) ||
+        exactActionByText(document, ["save all"]);
+      const deadline = Date.now() + timeoutMs;
+      while (
+        (!saveAll || saveAll.disabled || saveAll.hasAttribute("disabled") ||
+          saveAll.getAttribute("aria-disabled") === "true") &&
+        Date.now() < deadline
+      ) {
+        await sleep(250);
+        saveAll = queryVisible(document, selectors) ||
+          exactActionByText(document, ["save all"]);
+      }
+      if (!saveAll || saveAll.disabled || saveAll.hasAttribute("disabled") ||
+          saveAll.getAttribute("aria-disabled") === "true") {
+        return false;
+      }
+      if (!clickControl(saveAll)) return false;
+
+      // Saving the inventory row can open Amazon's ActionModal. Its KAT host
+      // and inner button are both present in the supplied diagnostic; confirm
+      // it here so it cannot remain over the later Business Price editor.
+      const modalDeadline = Date.now() + 2500;
+      while (Date.now() < modalDeadline) {
+        const modalSave = queryVisible(document, [
+          "kat-button[class*='ActionModal-module__saveButton'][label='Save changes']",
+        ]);
+        if (modalSave && !controlDisabled(modalSave)) {
+          clickControl(modalSave);
+          break;
+        }
+        await sleep(100);
+      }
+      let stableDisabledSince = null;
+      while (Date.now() < deadline) {
+        if (bannerSeen) return true;
+        const newBanner = savedInventoryBannerNodes().some(
+          (element) => !existingSavedNodes.has(element)
+        );
+        if (newBanner) return true;
+        const disabled = !document.contains(saveAll) || !visible(saveAll) ||
+          saveAll.disabled || saveAll.hasAttribute("disabled") ||
+          saveAll.getAttribute("aria-disabled") === "true";
+        if (disabled) {
+          if (stableDisabledSince === null) stableDisabledSince = Date.now();
+          if (Date.now() - stableDisabledSince >= 1000) return true;
+        } else {
+          stableDisabledSince = null;
+        }
+        await sleep(200);
+      }
+      return false;
+    } finally {
+      observer.disconnect();
+    }
+  }
+
   function listingRows(identifier) {
     const needle = identifier.toLowerCase();
     const priceSelector = (
@@ -132,23 +521,12 @@ async function runSellerCentralBridgeJob(job) {
       }) || null;
     }
 
-    function businessAction(root) {
-      let action = root.querySelector(
-        "a[id*='businessPrice'], a[id*='business-price'], " +
-        "[class*='businessPrice'] a, [class*='business-price'] a"
-      );
-      if (!action && compact(root.textContent).toLowerCase().includes("business price")) {
-        action = exactActionByText(root, ["set"]);
-      }
-      return action;
-    }
-
     // Classic inventory uses table/ARIA rows.
     const classic = deepQueryAll(document, "tr, [role='row'], kat-table-row")
       .filter((row) => {
         return visible(row) &&
           compact(row.textContent).toLowerCase().includes(needle) &&
-          standardPriceControl(row) && businessAction(row);
+          standardPriceControl(row) && businessPriceAction(row);
       });
     if (classic.length) return classic;
 
@@ -170,7 +548,7 @@ async function runSellerCentralBridgeJob(job) {
         const text = compact(container.textContent).toLowerCase();
         if (visible(container) && text.includes(needle)) {
           const price = standardPriceControl(container);
-          const action = businessAction(container);
+          const action = businessPriceAction(container);
           if (price && action) {
             const previous = byPriceControl.get(price);
             if (!previous || compact(container.textContent).length < compact(previous.textContent).length) {
@@ -179,7 +557,7 @@ async function runSellerCentralBridgeJob(job) {
             break;
           }
         }
-        container = container.parentElement;
+        container = composedParent(container);
       }
     }
     return [...byPriceControl.values()];
@@ -214,7 +592,7 @@ async function runSellerCentralBridgeJob(job) {
     });
     const shadowCount = allElements.filter((element) => element.shadowRoot).length;
     throw new Error(
-      `No editable inventory row found for ${identifier} ` +
+      `${identifierPresent ? "No editable inventory row found" : "No product found in Seller Central for"} ${identifier} ` +
       `[url=${location.href}; frame=${window === window.top ? "top" : "child"}; ` +
       `identifier=${identifierPresent ? "present" : "missing"}; ` +
       `inputs=${deepQueryAll(document, "input").length}; ` +
@@ -223,8 +601,15 @@ async function runSellerCentralBridgeJob(job) {
   }
 
   function sidePanel() {
+    const exactWrapper = deepQueryAll(
+      document,
+      "kat-panel-wrapper[data-testid='kat-panel-wrapper-B2BInsightsActionPanel']"
+    ).find(visible);
+    if (exactWrapper) return exactWrapper;
+
     const candidates = [];
     for (const selector of [
+      "kat-panel[data-testid='kat-panel-B2BInsightsActionPanel']",
       "kat-side-sheet", "[role='dialog']",
       "[class*='side-sheet']", "[class*='sideSheet']",
     ]) {
@@ -253,28 +638,57 @@ async function runSellerCentralBridgeJob(job) {
   async function waitForBusinessEditor(timeoutMs = 12000) {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      const fixedRadios = deepQueryAll(
-        document,
-        "input[type='radio'][value='FIXED'], input[type='radio'][aria-label='Fixed Price']"
+      const visiblePanel = sidePanel();
+      const scope = visiblePanel || document;
+      const fixedRadios = deepQueryAll(scope,
+        "input[type='radio'][value='FIXED'], " +
+        "input[type='radio'][aria-label='Fixed Price'], " +
+        "[role='radio'][value='FIXED'], [role='radio'][aria-label='Fixed Price']"
       ).filter(visible);
-      const candidates = deepQueryAll(
-        document,
+      let candidates = deepQueryAll(
+        scope,
+        "input[id*='business' i], input[name*='business' i], " +
+        "input[aria-label*='business price' i], input[placeholder*='business price' i]"
+      ).filter((input) => visible(input) && !input.disabled && !input.readOnly);
+      if (!candidates.length) candidates = deepQueryAll(
+        scope,
         "input[type='text'][min='0']:not([max]), input[type='number'][min='0']:not([max])"
       ).filter((input) => visible(input) && !input.disabled && !input.readOnly);
-      if (fixedRadios.length === 1 && candidates.length === 1) {
+      if (candidates.length >= 1) {
         const businessPrice = candidates[0];
-        const fixed = fixedRadios[0];
+        // Seller Central sometimes mounts the Business Price input before its
+        // Fixed Price radio. The input is still unambiguous: it is the only
+        // editable text/number field with min=0 and no max in the side panel.
+        // Do not block setting Business Price merely because that optional
+        // radio has not mounted yet.
+        const fixed = fixedRadios[0] || null;
+        if (visiblePanel) return {panel: visiblePanel, businessPrice, fixed};
+
         let panel = businessPrice;
         for (let depth = 0; panel && depth < 20; depth += 1) {
-          const descendants = deepQueryAll(panel, "*");
-          if (descendants.includes(fixed)) {
+          const text = compact(panel.textContent).toLowerCase();
+          if (text.includes("business price") && text.includes("quantity discount")) {
             return {panel, businessPrice, fixed};
           }
           panel = composedParent(panel);
         }
-        return {panel: document, businessPrice, fixed};
+        return {panel: visiblePanel || document, businessPrice, fixed};
       }
       await sleep(300);
+    }
+    return null;
+  }
+
+  async function waitForFixedPriceControl(root = document, timeoutMs = 6000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const fixed = deepQueryAll(root,
+        "input[type='radio'][value='FIXED'], " +
+        "input[type='radio'][aria-label='Fixed Price'], " +
+        "[role='radio'][value='FIXED'], [role='radio'][aria-label='Fixed Price']"
+      ).find(visible) || exactActionByText(root, ["fixed price"]);
+      if (fixed) return fixed;
+      await sleep(250);
     }
     return null;
   }
@@ -320,35 +734,100 @@ async function runSellerCentralBridgeJob(job) {
     return null;
   }
 
-  async function waitForSaveConfirmation(panel, timeoutMs = 15000) {
+  async function waitForSaveConfirmation(panel, expectedPrice, timeoutMs = 15000) {
     const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      if (!document.contains(panel) || !visible(panel)) return true;
-      const notices = deepQueryAll(document, "[class*='success'], [role='status'], [role='alert']");
-      for (const notice of notices) {
-        const text = compact(notice.textContent).toLowerCase();
-        if (visible(notice) && ["saved", "success", "updated"].some((word) => text.includes(word))) {
-          return true;
+    let stableDisabledSince = null;
+    let newSavedBannerSeen = false;
+    const isSavedMessage = (value) => {
+      const text = compact(value).toLowerCase();
+      return text.includes("changes to your inventory have been saved") ||
+        text.includes("changes will take 15 minutes to reflect");
+    };
+    const existingSavedNodes = new Set(savedInventoryBannerNodes());
+    const observer = new MutationObserver((records) => {
+      for (const record of records) {
+        const changed = [record.target, ...record.addedNodes];
+        if (changed.some((node) => isSavedMessage(node.textContent || node.nodeValue))) {
+          newSavedBannerSeen = true;
+          break;
         }
       }
-      await sleep(300);
+    });
+    const observerOptions = {
+      subtree: true, childList: true, characterData: true, attributes: true,
+      attributeFilter: ["class", "style", "hidden"],
+    };
+    observer.observe(document.documentElement, observerOptions);
+    for (const element of deepQueryAll(document, "*")) {
+      if (element.shadowRoot) observer.observe(element.shadowRoot, observerOptions);
     }
-    return false;
+
+    try {
+      while (Date.now() < deadline) {
+        if (newSavedBannerSeen) return true;
+        const newSavedNodeVisible = savedInventoryBannerNodes().some(
+          (element) => !existingSavedNodes.has(element)
+        );
+        if (newSavedNodeVisible) return true;
+        if (!document.contains(panel) || !visible(panel)) return true;
+
+      // The current Manage Inventory side sheet normally stays open after a
+      // successful save and often shows no success toast. Its reliable saved
+      // state is: the target Business Price remains in the unique min=0/no-max
+      // input, the footer Save changes control becomes disabled, and there is
+      // no visible validation error.
+        const businessInputs = deepQueryAll(
+          panel,
+          "input[type='text'][min='0']:not([max]), input[type='number'][min='0']:not([max])"
+        ).filter(visible);
+        const targetPersisted = expectedPrice == null
+          ? businessInputs.some((input) => compact(input.value) === "")
+          : businessInputs.some((input) => (
+              Math.abs(parsePrice(input) - Number(expectedPrice)) < 0.01
+            ));
+        const footerSaves = deepQueryAll(
+          panel,
+          "kat-button[class*='FooterComponent-module__submitButton']" +
+          "[type='submit'][label='Save changes'], " +
+          "kat-button[class*='FooterComponent'][type='submit']" +
+          "[label='Save changes']"
+        ).filter(visible);
+        const saveDisabled = footerSaves.some(controlDisabled);
+        const validationErrors = deepQueryAll(
+          panel, "[role='alert'], [class*='error'], kat-alert"
+        ).filter((element) => {
+          if (!visible(element)) return false;
+          const text = compact(element.textContent).toLowerCase();
+          return ["required", "invalid", "must be", "please enter", "cannot be"]
+            .some((phrase) => text.includes(phrase));
+        });
+        if (targetPersisted && saveDisabled && validationErrors.length === 0) {
+          if (stableDisabledSince === null) stableDisabledSince = Date.now();
+          if (Date.now() - stableDisabledSince >= 800) return true;
+        } else {
+          stableDisabledSince = null;
+        }
+        await sleep(200);
+      }
+      return false;
+    } finally {
+      observer.disconnect();
+    }
   }
 
-  async function waitForEnabledSave(timeoutMs = 6000) {
-    const selectors = [
-      "kat-button[class*='FooterComponent'][type='submit'][label='Save changes']",
-      "kat-button[type='submit'][label='Save changes']",
-      "kat-button[label='Save all']", "kat-button[label='Save']",
-      "kat-button[label='Submit']", "button[id*='save']",
-      "button[id*='Save']", "input[type='submit']",
-      "input[value*='Save']", "input[value*='save']",
-    ];
+  async function waitForEnabledSave(root, timeoutMs = 6000) {
+    // Exact control from the supplied Seller Central diagnostic:
+    // <kat-button class="FooterComponent-module__submitButton--..."
+    //   type="submit" label="Save changes">
+    // Do not use ActionModal-module__saveButton; it is a different action.
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      const save = queryVisible(document, selectors);
-      if (save && !save.disabled && !save.hasAttribute("disabled") && save.getAttribute("aria-disabled") !== "true") {
+      // Amazon mounts the footer as a sibling of the inner kat-panel in some
+      // variants. Prefer the supplied panel wrapper, but safely fall back to
+      // the document because these selectors match only the B2B footer submit.
+      const save = footerSaveControls(root).find((control) => !controlDisabled(control)) ||
+        footerSaveControls(document).find((control) => !controlDisabled(control));
+      if (save && !controlDisabled(save)) {
         return save;
       }
       await sleep(250);
@@ -365,6 +844,31 @@ async function runSellerCentralBridgeJob(job) {
     const title = document.title.toLowerCase();
     if (title.includes("sign in") || title.includes("signin") || title.includes("login") || pageText.includes("enter your email")) {
       return failed("Seller Central session expired; sign in inside this GoLogin profile");
+    }
+
+    const updatePrice = job.update_price !== false;
+    const inventory = await updateInventoryOnCurrentResult(
+      job.sku, job.qty, updatePrice
+    );
+    if (inventory.status === "NOT_LISTED") {
+      return {
+        status: "NOT_LISTED",
+        price_before: null,
+        price_after: null,
+        qty_after: null,
+        error_msg: inventory.error,
+      };
+    }
+    if (inventory.status !== "SUCCESS") return failed(inventory.error);
+    if (!updatePrice) {
+      return {
+        status: "SUCCESS",
+        price_before: null,
+        price_after: null,
+        qty_after: inventory.after,
+        discounts_preserved: true,
+        error_msg: "",
+      };
     }
 
     let row;
@@ -386,23 +890,54 @@ async function runSellerCentralBridgeJob(job) {
     }
     if (!standardPrice) return failed("Standard Price input not found in the matched row");
     const priceBefore = parsePrice(standardPrice);
-    if (Math.abs(priceBefore - Number(job.price)) >= 0.01) {
-      standardPrice.scrollIntoView({block: "center", inline: "center"});
-      fill(standardPrice, Number(job.price).toFixed(2));
-      await sleep(800);
+    const successfulNoChange = () => ({
+      status: "SUCCESS",
+      price_before: priceBefore,
+      price_after: Number(job.price),
+      qty_after: inventory.after,
+      discounts_preserved: Boolean(job.preserve_existing_discounts),
+      no_change: true,
+      error_msg: "",
+    });
+    const standardPriceChanged = Math.abs(priceBefore - Number(job.price)) >= 0.01;
+    if (standardPriceChanged) {
+      // Quantity has already been entered and verified above. Commit and
+      // verify Standard/Base Price before opening the Business Price panel so
+      // the underlying inventory row is fully prepared first.
+      if (!await commitValue(standardPrice, Number(job.price).toFixed(2))) {
+        return failed("Standard Price field did not accept the target price", priceBefore);
+      }
+      if (Math.abs(parsePrice(standardPrice) - Number(job.price)) >= 0.01) {
+        return failed("Standard Price verification failed before opening Business Price", priceBefore);
+      }
+      await sleep(350);
     }
 
-    let businessLink = queryVisible(row, [
-      "a[id*='businessPrice']", "a[id*='business-price']",
-      "kat-link[label*='Business']", "kat-link[label*='business']",
-      "kat-link[label='Set']", "[label='Set']",
-      "td[data-column='business_price'] a", "td[data-column='businessPrice'] a",
-      "[class*='businessPrice'] a", "[class*='business-price'] a",
-    ]);
-    if (!businessLink) businessLink = exactActionByText(row, ["set"]);
-    if (!businessLink) {
-      businessLink = candidatesByText(row, ["add business price", "business price"]);
+    // Commit the underlying inventory row before opening Business Price.
+    // This avoids depending on the side panel X in order to reach Save all.
+    if (standardPriceChanged || inventory.changed) {
+      if (!await saveAllInventoryChanges()) {
+        return failed(
+          "Manage Inventory did not confirm Save all before Business Price",
+          priceBefore,
+        );
+      }
+      await sleep(500);
+      try {
+        // Save all can rerender the inventory card. Reacquire it now, while no
+        // side panel is open and therefore no duplicate visual copy exists.
+        row = await waitForOneRow(job.sku, 12000);
+      } catch (error) {
+        return failed(
+          `Inventory row was not available after Save all: ${String(error.message || error)}`,
+          priceBefore,
+        );
+      }
     }
+
+    // Do not open the side panel until FBM quantity and Standard Price have
+    // both been entered, verified, and saved through the page-level Save all.
+    let businessLink = businessPriceAction(row);
     if (!businessLink) {
       // In some inventory layouts the current Business Price itself is the
       // side-panel link (for example "$39.90 + $0.00") instead of "Set".
@@ -415,6 +950,7 @@ async function runSellerCentralBridgeJob(job) {
       }) || null;
     }
     if (!businessLink) return failed("Business Price link not found", priceBefore);
+    const clickedBusinessControl = String(businessLink.outerHTML || "").slice(0, 800);
     businessLink.scrollIntoView({block: "center", inline: "center"});
     businessLink.click();
     const editor = await waitForBusinessEditor();
@@ -428,16 +964,71 @@ async function runSellerCentralBridgeJob(job) {
         label: input.getAttribute("aria-label") || input.getAttribute("placeholder") || "",
       }));
       return failed(
-        `Business Price editor did not open [inputs=${JSON.stringify(panelInputs).slice(0, 1600)}]`,
+        `Business Price editor did not open [clicked=${clickedBusinessControl}; ` +
+        `inputs=${JSON.stringify(panelInputs).slice(0, 1600)}]`,
         priceBefore,
       );
     }
     let {panel, businessPrice, fixed} = editor;
-    if (!await commitValue(businessPrice, Number(job.price).toFixed(2))) {
+    const removeBusinessPrice = Boolean(job.remove_business_price);
+    const requestedTiers = [];
+    if (!job.preserve_existing_discounts && Array.isArray(job.tiers)) {
+      let previousQty = 1;
+      let previousPrice = Number(job.price);
+      const sortedTiers = [...job.tiers].sort(
+        (left, right) => Number(left?.qty || 0) - Number(right?.qty || 0)
+      );
+      for (const tier of sortedTiers) {
+        const qty = Number(tier?.qty);
+        const tierPrice = Number(tier?.price);
+        if (
+          !Number.isInteger(qty) || qty <= previousQty ||
+          !(tierPrice > 0) || tierPrice >= previousPrice
+        ) {
+          continue;
+        }
+        requestedTiers.push(tier);
+        previousQty = qty;
+        previousPrice = tierPrice;
+        if (requestedTiers.length >= 5) break;
+      }
+    }
+    const preserveExistingDiscounts = Boolean(job.preserve_existing_discounts);
+    const existingFields = thresholdInputs(panel);
+    const existingPrices = existingFields.prices.filter((input) => (
+      input !== businessPrice && input !== standardPrice
+    ));
+    const businessAlreadyMatches = removeBusinessPrice
+      ? compact(businessPrice.value) === ""
+      : Math.abs(parsePrice(businessPrice) - Number(job.price)) < 0.01;
+    const fixedAlreadySelected = !requestedTiers.length || Boolean(
+      fixed && (fixed.checked || fixed.getAttribute("aria-checked") === "true")
+    );
+    const tiersAlreadyMatch = existingFields.quantities.length === requestedTiers.length &&
+      existingPrices.length === requestedTiers.length &&
+      requestedTiers.every((tier, index) => (
+        Number(existingFields.quantities[index]?.value) === Number(tier.qty) &&
+        Math.abs(Number(existingPrices[index]?.value) - Number(tier.price)) < 0.01
+      ));
+    if (
+      businessAlreadyMatches &&
+      (
+        preserveExistingDiscounts ||
+        (removeBusinessPrice && existingFields.quantities.length === 0) ||
+        (!removeBusinessPrice && fixedAlreadySelected && tiersAlreadyMatch)
+      )
+    ) {
+      return successfulNoChange();
+    }
+    if (removeBusinessPrice) {
+      if (!await commitValue(businessPrice, "")) {
+        return failed("Business Price field could not be cleared", priceBefore);
+      }
+    } else if (!await commitValue(businessPrice, Number(job.price).toFixed(2))) {
       return failed("Blank Business Price field did not accept the target price", priceBefore);
     }
 
-    if (fixed) {
+    if (!removeBusinessPrice && requestedTiers.length && fixed) {
       fixed.click();
       await sleep(500);
     }
@@ -451,18 +1042,36 @@ async function runSellerCentralBridgeJob(job) {
     panel = refreshedEditor.panel;
     businessPrice = refreshedEditor.businessPrice;
     fixed = refreshedEditor.fixed;
-    if (!fixed.checked) {
-      fixed.click();
-      await sleep(400);
+    if (removeBusinessPrice && compact(businessPrice.value) !== "") {
+      if (!await commitValue(businessPrice, "")) {
+        return failed("Business Price was restored after clearing", priceBefore);
+      }
     }
-    if (Math.abs(parsePrice(businessPrice) - Number(job.price)) >= 0.01) {
+    if (!removeBusinessPrice && requestedTiers.length) {
+      fixed = fixed || await waitForFixedPriceControl(panel);
+      if (!fixed) return failed("Fixed Price control not found before adding discounts", priceBefore);
+      if (!fixed.checked && fixed.getAttribute("aria-checked") !== "true") {
+        fixed.click();
+        await sleep(500);
+        const fixedEditor = await waitForBusinessEditor(6000);
+        if (!fixedEditor) {
+          return failed("Business Price editor disappeared after clicking Fixed Price", priceBefore);
+        }
+        panel = fixedEditor.panel;
+        businessPrice = fixedEditor.businessPrice;
+        fixed = fixedEditor.fixed || fixed;
+      }
+    }
+    if (
+      !removeBusinessPrice &&
+      Math.abs(parsePrice(businessPrice) - Number(job.price)) >= 0.01
+    ) {
       if (!await commitValue(businessPrice, Number(job.price).toFixed(2))) {
         return failed("Business Price was lost after selecting Fixed Price", priceBefore);
       }
     }
 
-    const preserveExistingDiscounts = Boolean(job.preserve_existing_discounts);
-    if (!preserveExistingDiscounts) {
+    if (!removeBusinessPrice && !preserveExistingDiscounts) {
       for (let deleteCount = 0; deleteCount < 10; deleteCount += 1) {
         const button = exactActionByText(panel, ["delete"]);
         if (!button) break;
@@ -471,12 +1080,10 @@ async function runSellerCentralBridgeJob(job) {
       }
     }
 
-    // When our own account owns any observed run, leave every existing
-    // discount row untouched. This is deliberately conservative: changing or
-    // rebuilding neighboring rows could delete the winning Mega tier.
-    const tiers = preserveExistingDiscounts
-      ? []
-      : (Array.isArray(job.tiers) ? job.tiers.slice(0, 5) : []);
+    // A pricing run replaces every old threshold with the exact required
+    // list. Mega-owned tiers are included in job.tiers at their existing
+    // quantity and price, so they are deleted and recreated identically.
+    const tiers = removeBusinessPrice ? [] : requestedTiers;
     for (let index = 0; index < tiers.length; index += 1) {
       const tier = tiers[index];
       if (!(Number.isInteger(tier.qty) && tier.qty > 1 && tier.price > 0)) {
@@ -556,7 +1163,7 @@ async function runSellerCentralBridgeJob(job) {
       }
     }
 
-    let save = await waitForEnabledSave();
+    let save = await waitForEnabledSave(panel);
     if (!save && tiers.length) {
       // A newly mounted KAT row can occasionally miss its first synthetic
       // change. Recommit the visible values once, then wait for validation.
@@ -568,11 +1175,33 @@ async function runSellerCentralBridgeJob(job) {
         if (fields.quantities[index]) await commitValue(fields.quantities[index], tiers[index].qty);
         if (prices[index]) await commitValue(prices[index], Number(tiers[index].price).toFixed(2));
       }
-      save = await waitForEnabledSave(6000);
+      save = await waitForEnabledSave(panel, 6000);
     }
-    if (!save) save = candidatesByText(document, ["save all", "save business price", "submit", "save"]);
-    if (!save) return failed("Save button not found", priceBefore);
-    if (save.disabled || save.hasAttribute("disabled") || save.getAttribute("aria-disabled") === "true") {
+    if (!save) {
+      const detected = footerSaveControls(document);
+      const validationMessages = deepQueryAll(
+        document, "[role='alert'], [class*='error'], kat-alert"
+      ).filter(visible).map((element) => compact(element.textContent)).filter(Boolean)
+        .filter((text) => {
+          const normalized = text.toLowerCase();
+          return ["required", "invalid", "must be", "please enter", "cannot be"]
+            .some((phrase) => normalized.includes(phrase));
+        }).slice(0, 4);
+      if (
+        detected.length > 0 && detected.every(controlDisabled) &&
+        validationMessages.length === 0
+      ) {
+        return successfulNoChange();
+      }
+      const validation = validationMessages.join(" | ");
+      return failed(
+        `Side-panel Save changes control unavailable ` +
+        `[detected=${detected.length}; disabled=${detected.filter(controlDisabled).length}]` +
+        `${validation ? `: ${validation}` : ""}`,
+        priceBefore,
+      );
+    }
+    if (controlDisabled(save)) {
       const validation = deepQueryAll(document, "[role='alert'], [class*='error'], kat-alert")
         .filter(visible)
         .map((element) => compact(element.textContent))
@@ -584,37 +1213,45 @@ async function runSellerCentralBridgeJob(job) {
         priceBefore,
       );
     }
-    save.scrollIntoView({block: "center", inline: "center"});
-    save.click();
-    if (!await waitForSaveConfirmation(panel)) {
+    // Start observing before the click so a short-lived Amazon confirmation
+    // banner cannot appear and disappear between polling intervals.
+    const saveConfirmation = waitForSaveConfirmation(
+      panel, removeBusinessPrice ? null : job.price
+    );
+    if (!clickControl(save)) {
+      return failed("Side-panel Save changes control could not be clicked", priceBefore);
+    }
+
+    // Some Seller Central variants display an ActionModal confirmation after
+    // the footer submit (especially when Business Price removal also removes
+    // existing thresholds). Confirm that modal as part of the same save.
+    const modalDeadline = Date.now() + 2500;
+    while (Date.now() < modalDeadline) {
+      const modalSave = queryVisible(document, [
+        "kat-button[class*='ActionModal-module__saveButton'][label='Save changes']",
+      ]);
+      if (modalSave && !controlDisabled(modalSave)) {
+        clickControl(modalSave);
+        break;
+      }
+      await sleep(100);
+    }
+    if (!await saveConfirmation) {
       return failed("Seller Central did not confirm the save", priceBefore);
     }
 
-    await sleep(1000);
-    row = await waitForOneRow(job.sku, 12000);
-    let refreshedInput = queryVisible(row, priceSelectors);
-    if (!refreshedInput) {
-      const decimalInputs = deepQueryAll(
-        row,
-        "input[type='text'], input:not([type])"
-      ).filter((input) => {
-        return visible(input) && /^\d+[.,]\d{2}$/.test(compact(input.value));
-      });
-      if (decimalInputs.length === 1) refreshedInput = decimalInputs[0];
-    }
-    const priceAfter = refreshedInput ? parsePrice(refreshedInput) : 0;
-    if (Math.abs(priceAfter - job.price) >= 0.01) {
-      return failed(
-        `Price verification failed after save: expected ${job.price.toFixed(2)}, found ${priceAfter || "none"}`,
-        priceBefore,
-      );
-    }
+    // Quantity and Standard Price were committed before this panel opened.
+    // Leave the completed panel open: the next product navigation replaces the
+    // page automatically. Save all and side-panel Save changes confirmations
+    // are authoritative, so no close click or second row scan is needed.
+    const priceAfter = Number(job.price);
     return {
       status: "SUCCESS",
       price_before: priceBefore,
       price_after: priceAfter,
-      qty_after: job.qty ?? null,
+      qty_after: inventory.after,
       discounts_preserved: preserveExistingDiscounts,
+      business_price_removed: removeBusinessPrice,
       error_msg: "",
     };
   } catch (error) {

@@ -40,6 +40,7 @@ class SellerNativeBridgeTests(unittest.TestCase):
                 result = bridge.submit_update(
                     "B012345678",
                     21.5,
+                    qty=67,
                     tiers=[{"qty": 5, "price": 20.0}],
                 )
                 self.assertEqual(result["status"], "SUCCESS")

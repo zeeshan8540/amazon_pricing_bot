@@ -65,7 +65,13 @@ class SellerCentralNativeBridgeSession:
         qty=None,
         tiers=None,
         preserve_existing_discounts=False,
+        update_price=True,
+        remove_business_price=False,
     ):
+        if qty is not None:
+            qty = int(qty)
+            if qty < 0:
+                raise ValueError("Seller Central inventory quantity cannot be negative")
         job = {
             "id": uuid.uuid4().hex,
             "type": "UPDATE_SELLER_CENTRAL",
@@ -74,6 +80,8 @@ class SellerCentralNativeBridgeSession:
             "qty": qty,
             "tiers": list(tiers or []),
             "preserve_existing_discounts": bool(preserve_existing_discounts),
+            "update_price": bool(update_price),
+            "remove_business_price": bool(remove_business_price),
             "url": (
                 "https://sellercentral.amazon.com/myinventory/inventory"
                 "?fulfilledBy=all&page=1&pageSize=50&searchField=all"

@@ -27,8 +27,6 @@ class BusinessPrimeExtensionScraper:
             hostname == "amazon.com" or hostname.endswith(".amazon.com")
         ):
             raise ValueError("Only HTTPS Amazon product links are allowed")
-        if "currency=" not in url:
-            url += ("&" if "?" in url else "?") + "currency=USD"
         return url
 
     @staticmethod
@@ -42,11 +40,16 @@ class BusinessPrimeExtensionScraper:
             "error_msg": message,
         }
 
-    def scrape_asin_details(self, asin: str, link: str = "") -> Dict[str, Any]:
+    def scrape_asin_details(
+        self, asin: str, link: str = "", max_quantity: int = 30
+    ) -> Dict[str, Any]:
         asin = str(asin).strip().upper()
+        max_quantity = max(1, min(30, int(max_quantity)))
         try:
             url = self._product_url(asin, link)
-            result = self.bridge.submit_scrape(asin, url)
+            result = self.bridge.submit_scrape(
+                asin, url, max_quantity=max_quantity
+            )
         except Exception as exc:
             logger.error("Extension scrape failed for %s: %s", asin, exc)
             return self._failed(asin, str(exc))
@@ -81,7 +84,7 @@ class BusinessPrimeExtensionScraper:
                 obs_qty = int(item["qty"])
                 obs_price = float(item["price"])
                 obs_seller = str(item.get("seller") or "Amazon").strip()[:200]
-                if 1 <= obs_qty <= 30 and obs_price > 0:
+                if 1 <= obs_qty <= max_quantity and obs_price > 0:
                     observations.append({
                         "qty": obs_qty,
                         "price": obs_price,

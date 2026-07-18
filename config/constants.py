@@ -16,30 +16,18 @@ SOURCE_COST_COL = 'R'
 BASE_ROI_COL = 'U'
 TIER_WRITE_START_COL = 'AI'
 TIER_WRITE_END_COL = 'BB'
-START_WRITE_COL = 'BH'
-END_WRITE_COL = 'BX'
-START_WRITE_IDX = col_letter_to_index(START_WRITE_COL) # 60
-END_WRITE_IDX = col_letter_to_index(END_WRITE_COL)     # 76
+START_WRITE_COL = 'BC'
+END_WRITE_COL = 'BF'
+START_WRITE_IDX = col_letter_to_index(START_WRITE_COL) # 55
+END_WRITE_IDX = col_letter_to_index(END_WRITE_COL)     # 58
 
-# Map output fields to column offsets from START_WRITE_IDX (which is 0-offset)
+# Keep the per-row audit intentionally compact. All pricing, source metrics,
+# inventory status, and discount-tier data continue to use their ranges above.
 COL_MAP = {
-    'bot_last_run_ts': col_letter_to_index('BH'),
-    'bot_run_id': col_letter_to_index('BI'),
-    'scraped_price': col_letter_to_index('BJ'),
-    'scraped_qty_tier_1..n': col_letter_to_index('BK'),
-    'computed_cost_total': col_letter_to_index('BL'),
-    'computed_margin_pct': col_letter_to_index('BM'),
-    'computed_roi_pct': col_letter_to_index('BN'),
-    'decision': col_letter_to_index('BO'),
-    'decision_reason': col_letter_to_index('BP'),
-    'seller_central_price_before': col_letter_to_index('BQ'),
-    'seller_central_price_after': col_letter_to_index('BR'),
-    'seller_central_qty_after': col_letter_to_index('BS'),
-    'update_status': col_letter_to_index('BT'),
-    'error_message': col_letter_to_index('BU'),
-    'screenshot_link': col_letter_to_index('BV'),
-    'dry_run_flag': col_letter_to_index('BW'),
-    'notes': col_letter_to_index('BX')
+    'bot_run_date': col_letter_to_index('BC'),
+    'bot_run_time': col_letter_to_index('BD'),
+    'decision_reason': col_letter_to_index('BE'),
+    'updated_result': col_letter_to_index('BF'),
 }
 
 # Timeouts & Retries

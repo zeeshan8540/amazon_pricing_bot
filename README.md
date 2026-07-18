@@ -80,7 +80,22 @@ available.
 --limit N       Process at most N valid sheet rows
 --start-row N   Start at a specific sheet row (default 4)
 --resume        Continue after the last durably audited row
+--sheet-only    Check SPR and Amazon Business and write results only to Google Sheets
 ```
+
+`--sheet-only` performs real sheet writes (including SPR-derived metrics and
+the AI:BB offer tiers) but does not initialize or update Seller Central. It is
+a separate workflow from `--dry-run`, and cannot be combined with
+`--seller-only` or `--spr-sync`.
+
+```powershell
+python main.py --sheet-only --start-row 4 --limit 10
+```
+
+`--seller-only` also includes rows whose column-I status is `Out of Stock` or
+`Low Stock`. For those rows it sets Seller Central FBM inventory to zero and
+does not apply price or discount changes. Other rows retain their existing
+Seller Central inventory quantity.
 
 Logs are written under `logs/`; resume state is stored in
 `state/run_state.json`. Neither should be committed.

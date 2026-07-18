@@ -35,7 +35,7 @@ class BusinessPrimeScraper:
         self.base_url = "https://www.amazon.com"
 
     def navigate_to_asin(self, asin: str, link: str = "") -> bool:
-        """Navigates to the Amazon detail page, prioritizing the sheet URL and forcing USD."""
+        """Navigate to the Amazon detail page without adding currency parameters."""
         asin = str(asin).strip().upper()
         if not re.fullmatch(r"[A-Z0-9]{10}", asin):
             logger.error(f"Invalid ASIN format: {asin!r}")
@@ -49,11 +49,6 @@ class BusinessPrimeScraper:
             logger.error(f"Refusing non-Amazon product URL for ASIN {asin}")
             return False
         
-        # Ensure currency=USD is appended
-        if "currency=" not in url:
-            separator = "&" if "?" in url else "?"
-            url = f"{url}{separator}currency=USD"
-            
         logger.info(f"Navigating to detail URL: {url}")
         try:
             self.driver.get(url)
@@ -171,10 +166,41 @@ class BusinessPrimeScraper:
                 continue
         return "Amazon"
 
-    def scrape_asin_details(self, asin: str, link: str = "") -> Dict[str, Any]:
+    def open_direct_offers_panel(self, asin: str) -> bool:
+        """Open Amazon's AOD side panel when the detail page has no offer link."""
+        aod_url = (
+            f"{self.base_url}/dp/{asin}/ref=olp-opf-redir?"
+            "aod=1&th=1"
+        )
+        logger.info(
+            "No usable buying-options/free-shipping control was found. "
+            "Opening the direct offers-panel URL: %s",
+            aod_url,
+        )
+        try:
+            self.driver.get(aod_url)
+            WebDriverWait(self.driver, 12).until(
+                EC.presence_of_element_located((By.TAG_NAME, "body"))
+            )
+            if self.check_auth_or_captcha() != "OK":
+                return False
+            panel = WebDriverWait(self.driver, 12).until(
+                EC.visibility_of_element_located((By.ID, "aod-offer-list"))
+            )
+            if panel.is_displayed():
+                logger.info("Offers side panel opened through the direct AOD URL.")
+                return True
+        except Exception as error:
+            logger.warning("Direct offers-panel URL did not open the AOD panel: %s", error)
+        return False
+
+    def scrape_asin_details(
+        self, asin: str, link: str = "", max_quantity: int = 30
+    ) -> Dict[str, Any]:
         """
         Scrapes detail price, quantity discount ranges, and seller names.
         """
+        max_quantity = max(1, min(30, int(max_quantity)))
         result = {
             "asin": asin,
             "status": "FAILED",
@@ -259,8 +285,14 @@ class BusinessPrimeScraper:
                 except Exception:
                     continue
 
+            # A single-seller product can show only the normal buy box, with
+            # no clickable Free Delivery/Buying Options control. Amazon still
+            # exposes its offers sheet through the ASIN-specific AOD URL.
+            if not is_side_sheet:
+                is_side_sheet = self.open_direct_offers_panel(asin)
+
             # Quantities list to test
-            test_qtys = list(range(2, 31))
+            test_qtys = list(range(2, max_quantity + 1))
 
             if is_side_sheet:
                 # ----------------------------------------------------
@@ -432,7 +464,10 @@ class BusinessPrimeScraper:
                     select = Select(select_el)
                     dropdown_values = [int(opt.get_attribute("value")) for opt in select.options if opt.get_attribute("value").isdigit()]
                     if dropdown_values:
-                        test_qtys = [v for v in dropdown_values if v > 1 and v <= 30]
+                        test_qtys = [
+                            v for v in dropdown_values
+                            if v > 1 and v <= max_quantity
+                        ]
                 except Exception:
                     pass
 
@@ -562,7 +597,10 @@ class BusinessPrimeScraper:
                     if r["start_qty"] == r["end_qty"]:
                         desc = f"QTY {r['start_qty']} | ${r['price']:.2f} | {r['seller']}"
                     else:
-                        if idx == len(all_ranges) - 1 and observations[-1]["qty"] == 30:
+                        if (
+                            idx == len(all_ranges) - 1
+                            and observations[-1]["qty"] == max_quantity
+                        ):
                             desc = f"QTY {r['start_qty']}++ | ${r['price']:.2f} | {r['seller']}"
                         else:
                             desc = f"QTY {r['start_qty']}-{r['end_qty']} | ${r['price']:.2f} | {r['seller']}"
@@ -577,7 +615,7 @@ class BusinessPrimeScraper:
             result["b2b_tiers"] = b2b_tiers[:5]
             result["observations"] = observations
             result["scan_complete"] = bool(
-                observations and observations[-1]["qty"] == 30
+                observations and observations[-1]["qty"] == max_quantity
             )
             logger.info(f"Successfully scraped B2B Tiers: {result['b2b_tiers']}")
 

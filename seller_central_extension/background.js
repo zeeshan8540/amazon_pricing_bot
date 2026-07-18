@@ -11,7 +11,11 @@ function validJob(job) {
       /^[A-Z0-9]{10}$/.test(String(job.sku || ""));
     if (!common) return false;
     if (job.type === "UPDATE_SELLER_CENTRAL") {
-      return Number.isFinite(job.price) && job.price > 0;
+      const validPrice = Number.isFinite(job.price) && job.price > 0;
+      const validQty = job.qty == null || (
+        Number.isInteger(job.qty) && job.qty >= 0 && job.qty <= 999999
+      );
+      return validPrice && validQty;
     }
     if (job.type === "UPDATE_SELLER_INVENTORY") {
       return Number.isInteger(job.quantity) && job.quantity >= 0 && job.quantity <= 999999;

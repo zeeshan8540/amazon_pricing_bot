@@ -189,6 +189,8 @@ class SellerCentralExtensionBridgeSession:
         qty=None,
         tiers=None,
         preserve_existing_discounts=False,
+        update_price=True,
+        remove_business_price=False,
     ):
         if not self.server:
             raise RuntimeError("Seller Central extension bridge is not running")
@@ -200,6 +202,8 @@ class SellerCentralExtensionBridgeSession:
             "qty": qty,
             "tiers": list(tiers or []),
             "preserve_existing_discounts": bool(preserve_existing_discounts),
+            "update_price": bool(update_price),
+            "remove_business_price": bool(remove_business_price),
             "url": (
                 "https://sellercentral.amazon.com/myinventory/inventory"
                 "?fulfilledBy=all&page=1&pageSize=50&searchField=all"

@@ -26,7 +26,15 @@ class SellerCentralExtensionUpdater:
             "error_msg": message,
         }
 
-    def update_listing(self, sku, price, qty=None, driver=None, tiers_to_apply=None):
+    def update_listing(
+        self,
+        sku,
+        price,
+        qty=None,
+        driver=None,
+        tiers_to_apply=None,
+        update_price=True,
+    ):
         del driver
         sku = str(sku).strip().upper()
         if not re.fullmatch(r"[A-Z0-9]{10}", sku):
@@ -39,15 +47,64 @@ class SellerCentralExtensionUpdater:
             for tier in (tiers_to_apply or [])
             if isinstance(tier, dict)
         )
-        eligible_tiers = [
-            {
-                "qty": int(tier["qty"]),
-                "price": round(float(tier["price"]), 2),
-                "roi_pct": float(tier["roi_pct"]),
-            }
+        remove_business_price = any(
+            bool(tier.get("remove_business_price"))
             for tier in (tiers_to_apply or [])
-            if SellerCentralUpdater._tier_is_eligible(tier)
-        ][:5]
+            if isinstance(tier, dict)
+        )
+        eligible_tiers = []
+        previous_tier_price = float(price)
+        previous_tier_qty = 1
+        sortable_tiers = [
+            tier for tier in (tiers_to_apply or []) if isinstance(tier, dict)
+        ]
+        sortable_tiers.sort(key=lambda tier: int(tier.get("qty", 0) or 0))
+        for tier in sortable_tiers:
+            if not isinstance(tier, dict):
+                continue
+            reapply_exact = bool(tier.get("reapply_exact"))
+            try:
+                tier_qty = int(tier["qty"])
+                tier_price = float(tier["price"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            exact_is_valid = (
+                reapply_exact
+                and tier_qty > 1
+                and math.isfinite(tier_price)
+                and tier_price > 0
+                and tier_price < price
+            )
+            if (
+                tier_qty <= previous_tier_qty
+                or tier_price >= previous_tier_price
+                or (
+                    not exact_is_valid
+                    and not SellerCentralUpdater._tier_is_eligible(tier)
+                )
+            ):
+                if (
+                    tier_qty <= previous_tier_qty
+                    or tier_price >= previous_tier_price
+                ):
+                    logger.info(
+                        "Skipping Qty %s discount at $%.2f because it is not "
+                        "a higher quantity with a lower price than the previous "
+                        "accepted tier (Qty %s @ $%.2f)",
+                        tier_qty, tier_price, previous_tier_qty, previous_tier_price,
+                    )
+                continue
+            roi = tier.get("roi_pct")
+            roi = float(roi) if isinstance(roi, (int, float)) else settings.TARGET_ROI
+            eligible_tiers.append({
+                "qty": tier_qty,
+                "price": round(tier_price, 2),
+                "roi_pct": roi,
+            })
+            previous_tier_qty = tier_qty
+            previous_tier_price = tier_price
+            if len(eligible_tiers) >= 5:
+                break
 
         if self.dry_run:
             logger.info(
@@ -73,6 +130,8 @@ class SellerCentralExtensionUpdater:
                 qty,
                 eligible_tiers,
                 preserve_existing_discounts=preserve_existing_discounts,
+                update_price=update_price,
+                remove_business_price=remove_business_price,
             )
         except Exception as exc:
             logger.error("Seller Central extension update failed: %s", exc)
@@ -86,7 +145,7 @@ class SellerCentralExtensionUpdater:
             "qty_after": raw.get("qty_after", qty),
             "error_msg": str(raw.get("error_msg") or ""),
         }
-        if status == "SUCCESS":
+        if status == "SUCCESS" and update_price:
             try:
                 verified = float(result["price_after"])
             except (TypeError, ValueError):

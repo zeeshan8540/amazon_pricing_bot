@@ -187,7 +187,14 @@
       return {status: blocked, error_msg: `Verification block: ${blocked}`};
     }
 
-    const testQtys = Array.from({length: 29}, (_unused, index) => index + 2);
+    const maxQuantity = Math.max(
+      1,
+      Math.min(30, Number.parseInt(job.max_quantity, 10) || 30)
+    );
+    const testQtys = Array.from(
+      {length: Math.max(0, maxQuantity - 1)},
+      (_unused, index) => index + 2
+    );
     let basePrice = 0;
     let baseSeller = "Amazon";
     let ranges = [];
@@ -243,7 +250,9 @@
       if (select) {
         const options = [...select.options]
           .map((option) => Number(option.value))
-          .filter((qty) => Number.isInteger(qty) && qty > 1 && qty <= 30);
+          .filter((qty) => (
+            Number.isInteger(qty) && qty > 1 && qty <= maxQuantity
+          ));
         if (options.length) quantities = options;
       }
 
@@ -275,10 +284,10 @@
 
     const b2bTiers = ranges.slice(1, 6).map((range, index) => {
       const isLast = index === ranges.slice(1, 6).length - 1;
-      const scanReachedThirty = observations.at(-1)?.qty === 30;
+      const scanReachedLimit = observations.at(-1)?.qty === maxQuantity;
       const qtyText = range.start_qty === range.end_qty
-        ? (isLast && scanReachedThirty ? `${range.start_qty}++` : String(range.start_qty))
-        : (isLast && scanReachedThirty ? `${range.start_qty}++` : `${range.start_qty}-${range.end_qty}`);
+        ? (isLast && scanReachedLimit ? `${range.start_qty}++` : String(range.start_qty))
+        : (isLast && scanReachedLimit ? `${range.start_qty}++` : `${range.start_qty}-${range.end_qty}`);
       return {
         qty: range.start_qty,
         price: range.price,
@@ -292,7 +301,7 @@
       seller: baseSeller,
       b2b_tiers: b2bTiers,
       observations,
-      scan_complete: observations.at(-1)?.qty === 30,
+      scan_complete: observations.at(-1)?.qty === maxQuantity,
       error_msg: "",
     };
   } catch (error) {

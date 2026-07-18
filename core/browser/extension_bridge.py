@@ -169,13 +169,20 @@ class ExtensionBridgeSession:
         )
         return self
 
-    def submit_scrape(self, asin: str, url: str, zip_code: str = "77713") -> Dict[str, Any]:
+    def submit_scrape(
+        self,
+        asin: str,
+        url: str,
+        zip_code: str = "77713",
+        max_quantity: int = 30,
+    ) -> Dict[str, Any]:
         job = {
             "id": uuid.uuid4().hex,
             "type": "SCRAPE_AMAZON_BUSINESS",
             "asin": asin,
             "url": url,
             "zip_code": zip_code,
+            "max_quantity": max(1, min(30, int(max_quantity))),
         }
         return self._submit_job(job, f"ASIN {asin}", "Profile 1 extension")
 

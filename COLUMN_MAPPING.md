@@ -38,27 +38,18 @@ Seller Central preserve-existing-discounts guard for that product.
 The bot reads these cells back and uses only persisted, profitable quantities
 and prices for the Seller Central discount payload.
 
-## Bot audit output (`BH:BX`)
+## Compact bot audit output (`BC:BF`)
 
 | Column | Field |
 |---|---|
-| BH | `bot_last_run_ts` |
-| BI | `bot_run_id` |
-| BJ | `scraped_price` |
-| BK | `scraped_qty_tier_1..n` |
-| BL | `computed_cost_total` |
-| BM | `computed_margin_pct` |
-| BN | `computed_roi_pct` |
-| BO | `decision` |
-| BP | `decision_reason` |
-| BQ | `seller_central_price_before` |
-| BR | `seller_central_price_after` |
-| BS | `seller_central_qty_after` |
-| BT | `update_status` |
-| BU | `error_message` |
-| BV | `screenshot_link` |
-| BW | `dry_run_flag` |
-| BX | `notes` |
+| BC | Run date (`YYYY-MM-DD`) |
+| BD | Run time (`HH:MM:SS`, local machine time) |
+| BE | Decision/status reason |
+| BF | `Updated` when Seller Central accepted a change; otherwise `Not Updated` |
+
+The bot no longer writes new audit details to `BH:BX`. Existing values in
+those cells are not cleared or modified. The pricing, SPR, stock-status, and
+offer-tier ranges documented above remain unchanged.
 
 If the live spreadsheet layout changes, update `config/constants.py`,
 `core/sheets/column_map.py`, this document, and the range tests together.

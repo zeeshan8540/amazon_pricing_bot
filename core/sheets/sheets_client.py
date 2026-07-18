@@ -1,10 +1,11 @@
 import logging
 import os
 import re
+from core.inventory.restrictions import restriction_status_from_values
 import gspread
 from gspread.exceptions import SpreadsheetNotFound, APIError
 from config.settings import settings
-from config.constants import BASE_ROI_COL
+from config.constants import BASE_PRICE_COL, BASE_ROI_COL
 from core.sheets.column_map import row_to_input_data, parse_currency_to_float, parse_percent_to_float
 from typing import List, Dict, Any
 
@@ -71,6 +72,18 @@ class SheetsClient:
             row_vals = raw_rows[idx - 1]
             input_data = row_to_input_data(idx, row_vals)
             if input_data.get("asin"):
+                restriction = restriction_status_from_values(
+                    input_data.get("restriction_status", ""),
+                    input_data.get("stock_status", ""),
+                )
+                if restriction:
+                    logger.info(
+                        "Skipping row %s (%s): sheet restriction/status is %s.",
+                        idx,
+                        input_data["asin"],
+                        restriction,
+                    )
+                    continue
                 normalized_status = re.sub(
                     r"[\s_-]+", " ", input_data.get("stock_status", "").casefold()
                 ).strip()
@@ -161,3 +174,12 @@ class SheetsClient:
         if value is None or not str(value).strip() or "#" in str(value):
             raise ValueError(f"Column U{row_idx} did not return a valid ROI percentage")
         return round(parse_percent_to_float(value) * 100.0, 6)
+
+    def read_base_price(self, row_idx: int) -> float:
+        """Read the calculated product-level price from column N."""
+        rows = self.sheet.get(f"{BASE_PRICE_COL}{row_idx}:{BASE_PRICE_COL}{row_idx}")
+        value = rows[0][0] if rows and rows[0] else ""
+        price = parse_currency_to_float(value)
+        if price <= 0:
+            raise ValueError(f"Column N{row_idx} did not return a valid base price")
+        return round(price, 2)

@@ -8,8 +8,8 @@ class FakeBridge:
         self.result = result
         self.calls = []
 
-    def submit_scrape(self, asin, url):
-        self.calls.append((asin, url))
+    def submit_scrape(self, asin, url, max_quantity=30):
+        self.calls.append((asin, url, max_quantity))
         return self.result
 
 
@@ -29,14 +29,17 @@ class ExtensionScraperTests(unittest.TestCase):
             ],
         })
         scraper = BusinessPrimeExtensionScraper(bridge)
-        result = scraper.scrape_asin_details("B012345678")
+        result = scraper.scrape_asin_details("B012345678", max_quantity=7)
 
         self.assertEqual(result["status"], "SUCCESS")
         self.assertEqual(result["price"], 12.99)
         self.assertEqual(result["b2b_tiers"][0]["qty"], 5)
         self.assertEqual(result["observations"][1]["seller"], "Second Seller")
         self.assertTrue(result["scan_complete"])
-        self.assertIn("currency=USD", bridge.calls[0][1])
+        self.assertEqual(
+            bridge.calls[0][1], "https://www.amazon.com/dp/B012345678"
+        )
+        self.assertEqual(bridge.calls[0][2], 7)
 
     def test_non_amazon_link_is_rejected_before_bridge(self):
         bridge = FakeBridge({})

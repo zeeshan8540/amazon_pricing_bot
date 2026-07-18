@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Amazon Business Profile Bridge",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Lets the local repricer scrape Amazon Business through this Chrome profile.",
   "permissions": ["alarms", "debugger", "scripting", "storage", "tabs"],
   "host_permissions": [

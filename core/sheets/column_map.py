@@ -7,8 +7,10 @@ COL_ASIN = 3         # Col C
 COL_LINK = 4         # Col D
 COL_ITEM_NUMBER = 5  # Col E (source supplier item number)
 COL_MULTIPLIER = 6   # Col F
+COL_RESTRICTION = 7  # Col G (listing/inventory restriction notes)
 COL_STOCK_STATUS = 9 # Col I
 COL_TITLE = 10       # Col J
+COL_WEIGHT = 13      # Col M (LB for one Amazon sellable unit)
 COL_PRICE = 14       # Col N
 COL_COST = 18        # Col R
 COL_QTY = 24         # Col X (Temporary QTY input)
@@ -95,8 +97,10 @@ def row_to_input_data(row_idx: int, row_values: List[Any]) -> Dict[str, Any]:
         "asin": get_val(COL_ASIN),
         "link": get_val(COL_LINK),
         "item_number": get_val(COL_ITEM_NUMBER),
+        "restriction_status": get_val(COL_RESTRICTION),
         "stock_status": get_val(COL_STOCK_STATUS),
         "title": get_val(COL_TITLE),
+        "weight_lbs": parse_currency_to_float(get_val(COL_WEIGHT)),
         "multiplier": multiplier,
         "current_price": price,
     }
@@ -104,7 +108,7 @@ def row_to_input_data(row_idx: int, row_values: List[Any]) -> Dict[str, Any]:
 def output_data_to_row_updates(output_data: Dict[str, Any]) -> List[Any]:
     """
     Converts a structured output dictionary into a list of cell values
-    exactly spanning columns BH:BX.
+    exactly spanning the compact audit range BC:BF.
     """
     num_cols = END_WRITE_IDX - START_WRITE_IDX + 1
     row_values = [""] * num_cols
@@ -113,6 +117,20 @@ def output_data_to_row_updates(output_data: Dict[str, Any]) -> List[Any]:
         # Get offset from start write index (0-based)
         offset = col_idx - START_WRITE_IDX
         if 0 <= offset < num_cols:
-            row_values[offset] = output_data.get(field, "")
+            if field == "updated_result":
+                explicit = str(output_data.get(field, "")).strip()
+                if explicit:
+                    row_values[offset] = explicit
+                else:
+                    update_status = str(
+                        output_data.get("update_status", "")
+                    ).strip().upper()
+                    row_values[offset] = (
+                        "Updated"
+                        if update_status in {"SUCCESS", "QUEUED_FLAT_FILE"}
+                        else "Not Updated"
+                    )
+            else:
+                row_values[offset] = output_data.get(field, "")
 
     return row_values

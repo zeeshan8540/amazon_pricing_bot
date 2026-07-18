@@ -94,6 +94,17 @@ async function runSellerInventoryJob(job) {
     if (!input) await sleep(500);
   }
   if (!input) {
+    const identifierPresent = deepQueryAll(document, "*").some((element) => (
+      compact(element.textContent).toLowerCase().includes(job.sku.toLowerCase())
+    ));
+    if (!identifierPresent) {
+      return {
+        status: "NOT_LISTED",
+        qty_before: null,
+        qty_after: null,
+        error_msg: `No product found in Seller Central for ${job.sku}`,
+      };
+    }
     return failed(
       `FBM Available inventory input not found for ${job.sku} ` +
       `[url=${location.href}; inputs=${deepQueryAll(document, "input").length}]`

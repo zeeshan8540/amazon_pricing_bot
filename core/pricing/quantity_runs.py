@@ -6,9 +6,12 @@ def is_own_seller(seller: str) -> bool:
 
 
 def group_quantity_observations(
-    observations: List[Dict[str, Any]], scan_complete: bool = False
+    observations: List[Dict[str, Any]],
+    scan_complete: bool = False,
+    max_quantity: int = 30,
 ) -> List[Dict[str, Any]]:
     """Group consecutive observations with the same buy-box price and seller."""
+    max_quantity = max(1, min(30, int(max_quantity)))
     cleaned = []
     seen_qty = set()
     for item in sorted(observations or [], key=lambda value: int(value.get("qty", 0))):
@@ -17,7 +20,7 @@ def group_quantity_observations(
             price = float(item["price"])
         except (KeyError, TypeError, ValueError):
             continue
-        if qty < 1 or qty > 30 or price <= 0 or qty in seen_qty:
+        if qty < 1 or qty > max_quantity or price <= 0 or qty in seen_qty:
             continue
         seen_qty.add(qty)
         cleaned.append({
@@ -55,7 +58,7 @@ def group_quantity_observations(
         terminal_constant = (
             scan_complete
             and index == len(groups) - 1
-            and group["end_qty"] >= 30
+            and group["end_qty"] >= max_quantity
         )
         if terminal_constant:
             qty_text = f"{group['start_qty']}++"
@@ -78,3 +81,16 @@ def choose_roi_candidate(evaluated: List[Dict[str, Any]], minimum_roi: float):
         if item["roi_pct"] >= minimum_roi:
             return item
     return max(valid, key=lambda item: item["roi_pct"])
+
+
+def choose_profitable_candidate(
+    evaluated: List[Dict[str, Any]], minimum_roi: float
+):
+    """Return only the earliest candidate meeting ROI; never return a loss tier."""
+    for item in evaluated:
+        if (
+            isinstance(item.get("roi_pct"), (int, float))
+            and item["roi_pct"] >= minimum_roi
+        ):
+            return item
+    return None

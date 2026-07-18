@@ -7,7 +7,6 @@ from datetime import datetime
 import json
 
 from config.settings import settings
-from config.constants import START_WRITE_COL, END_WRITE_COL
 from core.sheets.sheets_client import SheetsClient
 from core.sheets.writer import SheetsWriter
 from core.browser.gologin_session import GoLoginSession
@@ -17,12 +16,17 @@ from core.browser.extension_bridge import ExtensionBridgeSession
 from core.scraper.business_prime_extension import BusinessPrimeExtensionScraper
 from core.scraper.spr_stock_extension import SprStockExtensionScraper
 from core.inventory.stock_rules import calculate_seller_quantity
+from core.inventory.restrictions import (
+    restriction_status_from_values,
+    stock_status_requires_zero,
+)
 from core.browser.seller_extension_bridge import SellerCentralExtensionBridgeSession
 from core.browser.seller_native_bridge import SellerCentralNativeBridgeSession
 from core.seller_central.extension_updater import SellerCentralExtensionUpdater
 from core.pricing.rules_engine import evaluate_pricing_decision
-from core.pricing.roi_price_solver import find_minimum_price_for_roi
+from core.pricing.quantity_limits import business_quantity_limit
 from core.pricing.quantity_runs import (
+    choose_profitable_candidate,
     choose_roi_candidate,
     group_quantity_observations,
     is_own_seller,
@@ -41,6 +45,48 @@ log_format = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 logging.basicConfig(level=logging.INFO, format=log_format)
 
 logger = logging.getLogger("bot.main")
+
+
+def seller_product_not_found(result_or_error):
+    """Return True only for an explicit Seller Central no-result outcome."""
+    if isinstance(result_or_error, dict):
+        if str(result_or_error.get("status", "")).upper() == "NOT_LISTED":
+            return True
+        value = result_or_error.get("error_msg", "")
+    else:
+        value = result_or_error
+    message = " ".join(str(value or "").casefold().split())
+    return "no product found in seller central" in message
+
+
+def mark_seller_product_not_listed(sheets_writer, row):
+    """Persist a Seller Central no-result outcome and continue safely."""
+    sheets_writer.write_stock_status(row["row_idx"], "Not Listed")
+    row["stock_status"] = "Not Listed"
+    logger.info(
+        "No product found in Seller Central for %s. Wrote 'Not Listed' to "
+        "column I on row %s; moving to the next product.",
+        row["asin"],
+        row["row_idx"],
+    )
+
+
+def product_restriction_status(row):
+    """Return the sheet's original restriction/status text when a row must be skipped."""
+    return restriction_status_from_values(
+        row.get("restriction_status", ""), row.get("stock_status", "")
+    )
+
+
+def log_restricted_product(row, status):
+    logger.info(
+        "Skipping row %s (%s) without opening SPR, Business Prime, or Seller "
+        "Central. Sheet restriction/status: %s",
+        row["row_idx"],
+        row["asin"],
+        status,
+    )
+
 
 # Add file handler for this specific run
 file_handler = logging.FileHandler(f"logs/run_{RUN_ID}.log", encoding="utf-8")
@@ -88,10 +134,19 @@ def parse_args():
             "price, and Seller Central FBM/Business values"
         ),
     )
+    parser.add_argument(
+        "--sheet-only",
+        dest="sheet_only",
+        action="store_true",
+        help=(
+            "Check SPR and Amazon Business, write calculated source metrics and "
+            "discount tiers to Google Sheets, and never update Seller Central"
+        ),
+    )
     return parser.parse_args()
 
 
-def run_seller_only(worklist, sheets_client, dry_run=False):
+def run_seller_only(worklist, sheets_client, sheets_writer, dry_run=False):
     """Apply previously reviewed sheet tiers without running a new scrape."""
     if settings.SELLER_CENTRAL_MODE != "extension":
         logger.error("--seller-only currently requires SELLER_CENTRAL_MODE=extension")
@@ -105,46 +160,114 @@ def run_seller_only(worklist, sheets_client, dry_run=False):
         for row in worklist:
             row_idx = row["row_idx"]
             asin = row["asin"]
+            restriction = product_restriction_status(row)
+            if restriction:
+                log_restricted_product(row, restriction)
+                continue
+
+            if stock_status_requires_zero(row.get("stock_status", "")):
+                logger.info(
+                    "Seller-only row %s: column I is %r; setting Seller Central "
+                    "FBM inventory to 0 and skipping price/discount changes.",
+                    row_idx,
+                    row.get("stock_status", ""),
+                )
+                if dry_run:
+                    result = {
+                        "status": "DRY_RUN_SKIPPED", "qty_after": 0, "error_msg": ""
+                    }
+                else:
+                    result = bridge.submit_inventory_update(asin, 0)
+                if seller_product_not_found(result):
+                    try:
+                        mark_seller_product_not_listed(sheets_writer, row)
+                    except Exception as exc:
+                        failed = True
+                        logger.error(
+                            "Row %s was not listed, but column I could not be updated: %s",
+                            row_idx,
+                            exc,
+                        )
+                    continue
+                if result.get("status") not in ("SUCCESS", "DRY_RUN_SKIPPED"):
+                    failed = True
+                    logger.error(
+                        "Seller-only inventory update failed for row %s: %s",
+                        row_idx,
+                        result.get("error_msg") or result.get("status"),
+                    )
+                    continue
+                if not dry_run:
+                    try:
+                        sync_sheet_stock_status(sheets_writer, row, 0)
+                    except Exception as exc:
+                        failed = True
+                        logger.error(
+                            "Seller-only row %s set inventory to 0 but failed to "
+                            "synchronize column I: %s",
+                            row_idx,
+                            exc,
+                        )
+                        continue
+                logger.info(
+                    "Seller-only inventory update completed for row %s with status %s.",
+                    row_idx,
+                    result.get("status"),
+                )
+                continue
+
             current_price = row["current_price"]
             sheet_tiers = sheets_client.read_written_offer_tiers(row_idx)
-            eligible = [
-                tier
-                for tier in sheet_tiers
-                if tier.get("qty", 0) > 1
-                and tier.get("roi_pct", float("-inf")) >= settings.TARGET_ROI
-            ][:5]
-            preserve_existing = any(
-                is_own_seller(tier.get("desc", "")) for tier in sheet_tiers
-            )
+            eligible = []
+            for tier in sheet_tiers:
+                if tier.get("qty", 0) <= 1:
+                    continue
+                if (
+                    is_own_seller(tier.get("desc", ""))
+                    and tier.get("roi_pct", float("-inf")) >= settings.TARGET_ROI
+                ):
+                    exact_tier = dict(tier)
+                    exact_tier["reapply_exact"] = True
+                    eligible.append(exact_tier)
+                elif tier.get("roi_pct", float("-inf")) >= settings.TARGET_ROI:
+                    eligible.append(tier)
+                if len(eligible) >= 5:
+                    break
 
-            if not eligible and not preserve_existing:
+            if not eligible:
                 logger.error(
-                    "Seller-only row %s was not sent: AI:BB has no profitable "
+                    "Seller-only row %s was not sent: AI:BB has no required "
                     "quantity discounts to apply.",
                     row_idx,
                 )
                 failed = True
                 continue
 
-            tiers_to_apply = list(eligible)
-            if preserve_existing:
-                tiers_to_apply.append({"preserve_existing_discounts": True})
-
             logger.info(
                 "Seller-only row %s: keeping Standard Price at $%.2f and "
-                "applying %s sheet discount(s) to %s%s.",
+                "replacing old discounts with %s sheet discount(s) on %s.",
                 row_idx,
                 current_price,
                 len(eligible),
                 asin,
-                " (existing discounts preserved)" if preserve_existing else "",
             )
             result = updater.update_listing(
                 asin,
                 current_price,
-                tiers_to_apply=tiers_to_apply,
+                tiers_to_apply=eligible,
             )
             if result.get("status") not in ("SUCCESS", "DRY_RUN_SKIPPED"):
+                if seller_product_not_found(result):
+                    try:
+                        mark_seller_product_not_listed(sheets_writer, row)
+                    except Exception as exc:
+                        failed = True
+                        logger.error(
+                            "Row %s was not listed, but column I could not be updated: %s",
+                            row_idx,
+                            exc,
+                        )
+                    continue
                 failed = True
                 logger.error(
                     "Seller-only update failed for row %s: %s",
@@ -177,7 +300,7 @@ def sync_sheet_stock_status(sheets_writer, row, seller_quantity):
 
 
 def refresh_spr_financials(sheets_client, sheets_writer, row, stock, dry_run=False):
-    """Write SPR pack metrics and raise N only enough to reach 2% in U."""
+    """Write SPR pack metrics and use the row's S-based formula when ROI is below 2%."""
     multiplier = row["multiplier"]
     weight_lbs = round(stock["weight_lbs"] * multiplier, 4)
     cost = round(stock["unit_price"] * multiplier, 2)
@@ -185,8 +308,9 @@ def refresh_spr_financials(sheets_client, sheets_writer, row, stock, dry_run=Fal
     if dry_run:
         logger.info(
             "[DRY RUN] Would write row %s M=%.4f LB and R=$%.2f; "
-            "column-N price goal would be evaluated from column U.",
-            row["row_idx"], weight_lbs, cost,
+            "if column U is below 2%%, N%s would receive "
+            "=S%s*(0.9816+0.2184).",
+            row["row_idx"], weight_lbs, cost, row["row_idx"], row["row_idx"],
         )
         return {"price": current_price, "price_changed": False, "weight_lbs": weight_lbs, "cost": cost}
 
@@ -200,17 +324,14 @@ def refresh_spr_financials(sheets_client, sheets_writer, row, stock, dry_run=Fal
         )
         return {"price": current_price, "price_changed": False, "roi_pct": current_roi, "weight_lbs": weight_lbs, "cost": cost}
 
-    def evaluate(candidate_price):
-        sheets_writer.write_base_price(row["row_idx"], candidate_price)
-        time.sleep(2.5)
-        return sheets_client.read_base_roi(row["row_idx"])
-
     try:
-        solved = find_minimum_price_for_roi(
-            current_price, current_roi, evaluate, target_roi=2.0
-        )
-        sheets_writer.write_base_price(row["row_idx"], solved["price"])
+        formula = sheets_writer.write_roi_base_price_formula(row["row_idx"])
         time.sleep(2.5)
+        solved_price = sheets_client.read_base_price(row["row_idx"])
+        if solved_price <= 0:
+            raise RuntimeError(
+                f"Column N{row['row_idx']} formula did not return a valid price"
+            )
         verified_roi = sheets_client.read_base_roi(row["row_idx"])
         if verified_roi < 2.0:
             raise RuntimeError(
@@ -220,13 +341,15 @@ def refresh_spr_financials(sheets_client, sheets_writer, row, stock, dry_run=Fal
         sheets_writer.write_base_price(row["row_idx"], current_price)
         raise
 
-    row["current_price"] = solved["price"]
+    row["current_price"] = solved_price
     logger.info(
-        "Row %s base price raised from $%.2f to $%.2f; column U ROI=%.4f%%.",
-        row["row_idx"], current_price, solved["price"], verified_roi,
+        "Row %s applied %s in column N: price changed from $%.2f to $%.2f; "
+        "column U ROI=%.4f%%.",
+        row["row_idx"], formula, current_price, solved_price, verified_roi,
     )
     return {
-        "price": solved["price"], "price_changed": True,
+        "price": solved_price,
+        "price_changed": round(solved_price, 2) != round(current_price, 2),
         "roi_pct": verified_roi, "weight_lbs": weight_lbs, "cost": cost,
     }
 
@@ -257,6 +380,10 @@ def run_spr_sync(worklist, sheets_client, sheets_writer, dry_run=False):
         for row in worklist:
             row_idx = row["row_idx"]
             asin = row["asin"]
+            restriction = product_restriction_status(row)
+            if restriction:
+                log_restricted_product(row, restriction)
+                continue
             item_number = row.get("item_number", "")
             multiplier = row["multiplier"]
             logger.info(
@@ -277,11 +404,62 @@ def run_spr_sync(worklist, sheets_client, sheets_writer, dry_run=False):
 
             plan = calculate_seller_quantity(stock["total_stock"], multiplier)
             quantity = plan["seller_quantity"]
+            if plan["source_units"] < 50:
+                logger.info(
+                    "SPR-sync row %s: %s sellable source units after x%s (< 50). "
+                    "Skipping cost, weight, ROI, and price work; setting FBM to 0.",
+                    row_idx,
+                    plan["source_units"],
+                    multiplier,
+                )
+                if dry_run:
+                    continue
+                result = seller_bridge.submit_inventory_update(asin, 0)
+                if seller_product_not_found(result):
+                    try:
+                        mark_seller_product_not_listed(sheets_writer, row)
+                    except Exception as exc:
+                        failed = True
+                        logger.error(
+                            "Row %s was not listed, but column I could not be updated: %s",
+                            row_idx,
+                            exc,
+                        )
+                    continue
+                if result.get("status") == "SUCCESS":
+                    try:
+                        sync_sheet_stock_status(sheets_writer, row, 0)
+                    except Exception as exc:
+                        failed = True
+                        logger.error(
+                            "SPR-sync row %s set FBM to 0 but failed column-I sync: %s",
+                            row_idx,
+                            exc,
+                        )
+                    continue
+                failed = True
+                logger.error(
+                    "SPR-sync row %s low-stock inventory update failed: %s",
+                    row_idx,
+                    result.get("error_msg") or result.get("status"),
+                )
+                continue
             try:
                 financials = refresh_spr_financials(
                     sheets_client, sheets_writer, row, stock, dry_run=dry_run
                 )
             except Exception as exc:
+                if seller_product_not_found(exc):
+                    try:
+                        mark_seller_product_not_listed(sheets_writer, row)
+                    except Exception as sheet_exc:
+                        failed = True
+                        logger.error(
+                            "Row %s was not listed, but column I could not be updated: %s",
+                            row_idx,
+                            sheet_exc,
+                        )
+                    continue
                 failed = True
                 logger.error(
                     "SPR-sync row %s failed SPR cost/weight/ROI processing: %s",
@@ -299,22 +477,45 @@ def run_spr_sync(worklist, sheets_client, sheets_writer, dry_run=False):
             )
             if dry_run:
                 logger.info(
-                    "[DRY RUN] Would update Seller Central %s FBM inventory to %s.",
+                    "[DRY RUN] Would update Seller Central %s FBM inventory to %s "
+                    "and ensure Standard/Business Price is $%.2f in one ASIN search.",
                     asin,
                     quantity,
+                    financials["price"],
                 )
                 continue
 
+            # SPR sync always verifies both prices against column N. Existing
+            # discounts are deliberately preserved because this mode does not
+            # perform a new Business Prime discount analysis.
+            tiers_to_apply = [{"preserve_existing_discounts": True}]
             try:
-                result = seller_bridge.submit_inventory_update(asin, quantity)
+                result = price_updater.update_listing(
+                    asin,
+                    financials["price"],
+                    qty=quantity,
+                    tiers_to_apply=tiers_to_apply,
+                    update_price=True,
+                )
             except Exception as exc:
                 failed = True
-                logger.error("SPR-sync row %s update failed: %s", row_idx, exc)
+                logger.error("SPR-sync row %s combined update failed: %s", row_idx, exc)
                 continue
             if result.get("status") != "SUCCESS":
+                if seller_product_not_found(result):
+                    try:
+                        mark_seller_product_not_listed(sheets_writer, row)
+                    except Exception as exc:
+                        failed = True
+                        logger.error(
+                            "Row %s was not listed, but column I could not be updated: %s",
+                            row_idx,
+                            exc,
+                        )
+                    continue
                 failed = True
                 logger.error(
-                    "SPR-sync row %s update failed: %s",
+                    "SPR-sync row %s combined update failed: %s",
                     row_idx,
                     result.get("error_msg") or result.get("status"),
                 )
@@ -338,27 +539,12 @@ def run_spr_sync(worklist, sheets_client, sheets_writer, dry_run=False):
                     row_idx,
                     verified_quantity,
                 )
-                if financials["price_changed"]:
-                    price_result = price_updater.update_listing(
-                        asin,
-                        financials["price"],
-                        tiers_to_apply=[{"preserve_existing_discounts": True}],
-                    )
-                    if price_result.get("status") != "SUCCESS":
-                        failed = True
-                        logger.error(
-                            "SPR-sync row %s inventory succeeded, but base/business "
-                            "price update failed: %s",
-                            row_idx,
-                            price_result.get("error_msg") or price_result.get("status"),
-                        )
-                        continue
-                    logger.info(
-                        "SPR-sync row %s updated Standard and Business Price to $%.2f "
-                        "without changing existing discounts.",
-                        row_idx,
-                        financials["price"],
-                    )
+                logger.info(
+                    "SPR-sync row %s updated FBM inventory and ensured Standard/Business "
+                    "Price is $%.2f in one ASIN search without changing existing discounts.",
+                    row_idx,
+                    financials["price"],
+                )
         return 1 if failed else 0
     finally:
         source_bridge.stop()
@@ -366,16 +552,40 @@ def run_spr_sync(worklist, sheets_client, sheets_writer, dry_run=False):
 
 def main():
     args = parse_args()
-    if args.seller_only and args.spr_sync:
-        logger.error("Use either --seller-only or --spr-sync, not both.")
+    selected_modes = sum(
+        bool(value) for value in (args.seller_only, args.spr_sync, args.sheet_only)
+    )
+    if selected_modes > 1:
+        logger.error(
+            "Use only one workflow mode: --seller-only, --spr-sync, or --sheet-only."
+        )
+        return 2
+    if args.sheet_only and args.dry_run:
+        logger.error(
+            "--sheet-only already disables Seller Central while keeping real sheet "
+            "writes; do not combine it with --dry-run."
+        )
+        return 2
+    if args.sheet_only and not settings.SOURCE_STOCK_ENABLED:
+        logger.error("--sheet-only requires SOURCE_STOCK_ENABLED=True.")
         return 2
     
     # Resolve dry-run setting
-    dry_run = True if args.dry_run else settings.DRY_RUN
-    logger.info(f"Starting repricer bot run: {RUN_ID} (Dry-Run: {dry_run})")
+    # Sheet-only must perform real Google Sheets writes even when the general
+    # environment default is DRY_RUN=True. Seller Central is independently
+    # disabled for this mode below.
+    dry_run = False if args.sheet_only else (True if args.dry_run else settings.DRY_RUN)
+    logger.info(
+        "Starting repricer bot run: %s (Dry-Run: %s, Sheet-Only: %s)",
+        RUN_ID,
+        dry_run,
+        args.sheet_only,
+    )
 
     try:
-        settings.validate(dry_run=dry_run)
+        # Sheet-only performs real Google Sheets writes but has the same
+        # Seller Central credential requirements as a non-mutating run.
+        settings.validate(dry_run=(dry_run or args.sheet_only))
     except ValueError as exc:
         logger.critical(str(exc))
         return 2
@@ -402,7 +612,13 @@ def main():
         worklist = sheets_client.get_worklist(
             limit=args.limit,
             start_row=start_row,
-            skip_stock_statuses=not args.spr_sync,
+            # Normal/SPR runs recheck these rows at SPR. Seller-only includes
+            # them so column I can explicitly drive a zero-inventory update.
+            skip_stock_statuses=not (
+                args.spr_sync
+                or args.seller_only
+                or (settings.SOURCE_STOCK_ENABLED and not args.seller_only)
+            ),
         )
         if not worklist:
             logger.info("No rows to process. Exiting.")
@@ -413,7 +629,9 @@ def main():
 
     if args.seller_only:
         logger.info("Seller-only mode: skipping Business Prime scraping.")
-        return run_seller_only(worklist, sheets_client, dry_run=dry_run)
+        return run_seller_only(
+            worklist, sheets_client, sheets_writer, dry_run=dry_run
+        )
     if args.spr_sync:
         logger.info(
             "SPR-sync mode: synchronizing source stock, cost, weight, ROI price, "
@@ -421,6 +639,12 @@ def main():
         )
         return run_spr_sync(
             worklist, sheets_client, sheets_writer, dry_run=dry_run
+        )
+
+    if args.sheet_only:
+        logger.info(
+            "Sheet-only mode: checking SPR and Amazon Business and writing "
+            "results to Google Sheets; Seller Central will not be opened or updated."
         )
 
     # 2. Connect to Browser Sessions
@@ -457,7 +681,9 @@ def main():
         # Note: We only need to start the Seller Central session if it is NOT a dry run!
         # If it is a dry run, we don't push any updates, so we don't open the Seller Central browser!
         sc_driver = None
-        if settings.SELLER_CENTRAL_MODE == "extension":
+        if args.sheet_only:
+            logger.info("Sheet-only mode: skipping Seller Central session initialization.")
+        elif settings.SELLER_CENTRAL_MODE == "extension":
             logger.info(
                 "Initializing manually launched GoLogin extension for Seller Central..."
             )
@@ -505,10 +731,10 @@ def main():
     if settings.SELLER_CENTRAL_MODE == "extension":
         updater = SellerCentralExtensionUpdater(
             bridge=sc_session,
-            dry_run=dry_run,
+            dry_run=(dry_run or args.sheet_only),
         )
     else:
-        updater = SellerCentralUpdater(dry_run=dry_run)
+        updater = SellerCentralUpdater(dry_run=(dry_run or args.sheet_only))
 
     # 4. Processing Loop
     try:
@@ -519,17 +745,36 @@ def main():
             current_sc_price = row["current_price"]
             row_pipeline_complete = False
 
-            from datetime import timezone
+            run_started_at = datetime.now()
             output_data = {
-                "bot_last_run_ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "bot_run_id": RUN_ID,
-                "dry_run_flag": dry_run,
-                "notes": ""
+                "bot_run_date": run_started_at.strftime("%Y-%m-%d"),
+                "bot_run_time": run_started_at.strftime("%H:%M:%S"),
+                "decision_reason": "",
             }
+
+            restriction = product_restriction_status(row)
+            if restriction:
+                log_restricted_product(row, restriction)
+                output_data["decision"] = "SKIP"
+                output_data["decision_reason"] = restriction
+                output_data["update_status"] = "NO_CHANGE"
+                output_data["error_message"] = ""
+                try:
+                    sheets_writer.write_row_results(row_idx, output_data)
+                except Exception as sheet_err:
+                    logger.error(
+                        "Failed to write restricted-row status for row %s: %s",
+                        row_idx,
+                        sheet_err,
+                    )
+                    break
+                save_checkpoint(RUN_ID, row_idx)
+                continue
             
             logger.info(f"--- Processing row {row_idx} | ASIN: {asin} | Current SC Price: ${current_sc_price:.2f} | Multiplier: x{multiplier} ---")
 
             seller_inventory_qty = None
+            low_stock_plan = None
             source_error = ""
             if source_scraper:
                 item_number = row.get("item_number", "")
@@ -542,23 +787,128 @@ def main():
                 if stock_result["status"] != "SUCCESS":
                     source_error = stock_result["error_msg"]
                 else:
-                    stock_plan = calculate_seller_quantity(
-                        stock_result["total_stock"], multiplier
+                    try:
+                        stock_plan = calculate_seller_quantity(
+                            stock_result["total_stock"], multiplier
+                        )
+                        seller_inventory_qty = stock_plan["seller_quantity"]
+                        if stock_plan["source_units"] < 50:
+                            low_stock_plan = stock_plan
+                            logger.info(
+                                "SPR row %s has only %s sellable source units after "
+                                "dividing total stock by x%s (< 50). Skipping cost, "
+                                "weight, ROI, and Business Prime discount checks.",
+                                row_idx,
+                                stock_plan["source_units"],
+                                multiplier,
+                            )
+                        else:
+                        # Normal pricing runs use the same SPR financial sync as
+                        # --spr-sync: M receives multiplied weight, R receives
+                        # multiplied unit cost, and N is recalculated when U is
+                        # below the configured 2% target.
+                            financials = refresh_spr_financials(
+                                sheets_client,
+                                sheets_writer,
+                                row,
+                                stock_result,
+                                dry_run=dry_run,
+                            )
+                            current_sc_price = financials["price"]
+                            row["current_price"] = current_sc_price
+                            row["weight_lbs"] = financials["weight_lbs"]
+
+                            output_data["notes"] = (
+                                f"SPR {item_number}: total={stock_plan['total_stock']}; "
+                                f"after x{multiplier}={stock_plan['source_units']}; "
+                                f"Seller Central FBM={seller_inventory_qty}"
+                            )
+                            logger.info(
+                                "SPR stock plan for row %s: total=%s / x%s = %s; "
+                                "FBM quantity=%s; M=%.4f LB; R=$%.2f.",
+                                row_idx,
+                                stock_plan["total_stock"],
+                                multiplier,
+                                stock_plan["source_units"],
+                                seller_inventory_qty,
+                                financials["weight_lbs"],
+                                financials["cost"],
+                            )
+                    except Exception as exc:
+                        source_error = f"SPR financial sync failed: {exc}"
+
+            if low_stock_plan is not None:
+                output_data["decision"] = "OUT_OF_STOCK"
+                output_data["decision_reason"] = (
+                    f"SPR stock after x{multiplier} is {low_stock_plan['source_units']}, "
+                    + (
+                        "below 50; recorded Out of Stock in Google Sheets; "
+                        "Seller Central was not changed."
+                        if args.sheet_only
+                        else "below 50; set Seller Central FBM quantity to 0."
                     )
-                    seller_inventory_qty = stock_plan["seller_quantity"]
-                    output_data["notes"] = (
-                        f"SPR {item_number}: total={stock_plan['total_stock']}; "
-                        f"after x{multiplier}={stock_plan['source_units']}; "
-                        f"Seller Central FBM={seller_inventory_qty}"
-                    )
+                )
+                output_data["seller_central_price_before"] = current_sc_price
+                output_data["seller_central_price_after"] = current_sc_price
+                if args.sheet_only:
                     logger.info(
-                        "SPR stock plan for row %s: total=%s / x%s = %s; FBM quantity=%s.",
+                        "Sheet-only row %s: SPR stock is below 50; recording the "
+                        "result without changing Seller Central inventory.",
                         row_idx,
-                        stock_plan["total_stock"],
-                        multiplier,
-                        stock_plan["source_units"],
-                        seller_inventory_qty,
                     )
+                    inventory_result = {
+                        "status": "DRY_RUN_SKIPPED", "qty_after": 0, "error_msg": ""
+                    }
+                    # In this workflow column I reflects the calculated source
+                    # availability even though Seller Central is untouched.
+                    sync_sheet_stock_status(sheets_writer, row, 0)
+                elif dry_run:
+                    inventory_result = {
+                        "status": "DRY_RUN_SKIPPED", "qty_after": 0, "error_msg": ""
+                    }
+                else:
+                    inventory_result = sc_session.submit_inventory_update(asin, 0)
+
+                if seller_product_not_found(inventory_result):
+                    mark_seller_product_not_listed(sheets_writer, row)
+                    output_data["decision"] = "NOT_LISTED"
+                    output_data["decision_reason"] = "No product found"
+                    output_data["update_status"] = "NOT_LISTED"
+                    output_data["error_message"] = "No product found"
+                    row_pipeline_complete = True
+                elif inventory_result.get("status") in ("SUCCESS", "DRY_RUN_SKIPPED"):
+                    output_data["seller_central_qty_after"] = 0
+                    output_data["update_status"] = inventory_result["status"]
+                    output_data["error_message"] = ""
+                    if not dry_run and not args.sheet_only:
+                        sync_sheet_stock_status(sheets_writer, row, 0)
+                    row_pipeline_complete = True
+                else:
+                    output_data["seller_central_qty_after"] = None
+                    output_data["update_status"] = "FAILED"
+                    output_data["error_message"] = str(
+                        inventory_result.get("error_msg") or "FBM inventory update failed"
+                    )
+
+                try:
+                    sheets_writer.write_row_results(row_idx, output_data)
+                except Exception as sheet_err:
+                    logger.error(
+                        "Failed to write low-stock result for row %s: %s", row_idx, sheet_err
+                    )
+                    break
+                if row_pipeline_complete:
+                    save_checkpoint(RUN_ID, row_idx)
+                    logger.info(
+                        "Row %s low-stock workflow completed; moving to the next product.",
+                        row_idx,
+                    )
+                    continue
+                logger.error(
+                    "Row %s low-stock Seller Central update failed; stopping for a safe retry.",
+                    row_idx,
+                )
+                break
 
             if source_error:
                 scrape_res = {
@@ -568,9 +918,18 @@ def main():
                 }
             else:
                 # Scrape details from Amazon Business Prime using link parameter.
-                logger.info("Row %s phase 2/4: checking Business Prime discounts...", row_idx)
+                max_business_qty = business_quantity_limit(row.get("weight_lbs", 0))
+                logger.info(
+                    "Row %s phase 2/4: column M weight is %.4f LB; checking "
+                    "Business Prime only through quantity %s (floor(50 / LB), cap 30)...",
+                    row_idx,
+                    row.get("weight_lbs", 0),
+                    max_business_qty,
+                )
                 link = row.get("link", "")
-                scrape_res = scraper.scrape_asin_details(asin, link)
+                scrape_res = scraper.scrape_asin_details(
+                    asin, link, max_quantity=max_business_qty
+                )
 
             if scrape_res["status"] == "SUCCESS":
                 scraped_price = scrape_res["price"]
@@ -590,6 +949,7 @@ def main():
                 quantity_groups = group_quantity_observations(
                     observations,
                     scan_complete=bool(scrape_res.get("scan_complete")),
+                    max_quantity=max_business_qty,
                 )
 
                 output_data["scraped_price"] = scraped_price
@@ -597,30 +957,26 @@ def main():
 
                 # B. For each constant-price run, test no more than five
                 # consecutive quantities. Stop ROI checks as soon as the first
-                # quantity reaches the configured target. Mega Mercato offers
-                # are recorded but never undercut or sent through ROI formulas.
+                # quantity reaches the configured target. Mega Mercato is
+                # evaluated at its exact price (never undercut): keep the same
+                # tier if profitable, otherwise move its tier to the first
+                # higher profitable quantity or remove it when none qualifies.
                 evaluation_cache = {}
 
                 def evaluate_observation(observation, desc):
                     qty = observation["qty"]
                     competitor_price = observation["price"]
                     seller = observation.get("seller", "Amazon")
-                    if is_own_seller(seller):
-                        return {
-                            "qty": qty,
-                            "price": competitor_price,
-                            "roi_pct": "",
-                            "margin_pct": "",
-                            "desc": desc,
-                            "seller": seller,
-                            "own_seller": True,
-                        }
                     cache_key = (qty, round(competitor_price, 2), seller.casefold())
                     if cache_key in evaluation_cache:
                         cached = dict(evaluation_cache[cache_key])
                         cached["desc"] = desc
                         return cached
-                    target_price = round(competitor_price - 0.10, 2)
+                    own_seller = is_own_seller(seller)
+                    target_price = round(
+                        competitor_price if own_seller else competitor_price - 0.10,
+                        2,
+                    )
                     try:
                         sheets_writer.write_pricing_inputs(row_idx, qty, target_price)
                         logger.info(
@@ -636,7 +992,7 @@ def main():
                             "margin_pct": recalc["margin_pct"],
                             "desc": desc,
                             "seller": seller,
-                            "own_seller": False,
+                            "own_seller": own_seller,
                         }
                         logger.info(
                             f"Recalculated ROI for Qty {qty}: {recalc['roi_pct']:.2f}%"
@@ -650,28 +1006,38 @@ def main():
                             "margin_pct": "",
                             "desc": desc,
                             "seller": seller,
-                            "own_seller": False,
+                            "own_seller": own_seller,
                         }
                     evaluation_cache[cache_key] = dict(evaluated)
                     return evaluated
 
                 selected_runs = []
                 base_result = None
+                unprofitable_mega_discount_seen = False
                 for group_index, group in enumerate(quantity_groups):
-                    if is_own_seller(group["seller"]):
-                        selected = evaluate_observation(
-                            group["observations"][0], group["desc"]
+                    own_run = is_own_seller(group["seller"])
+                    evaluated_run = []
+                    for observation in group["observations"][:5]:
+                        evaluated = evaluate_observation(observation, group["desc"])
+                        evaluated_run.append(evaluated)
+                        if (
+                            own_run
+                            and observation["qty"] > 1
+                            and isinstance(evaluated.get("roi_pct"), (int, float))
+                            and evaluated["roi_pct"] < settings.TARGET_ROI
+                        ):
+                            unprofitable_mega_discount_seen = True
+                        if (
+                            isinstance(evaluated.get("roi_pct"), (int, float))
+                            and evaluated["roi_pct"] >= settings.TARGET_ROI
+                        ):
+                            break
+                    if own_run:
+                        # Never write/reapply a Mega tier below the ROI target.
+                        selected = choose_profitable_candidate(
+                            evaluated_run, settings.TARGET_ROI
                         )
                     else:
-                        evaluated_run = []
-                        for observation in group["observations"][:5]:
-                            evaluated = evaluate_observation(observation, group["desc"])
-                            evaluated_run.append(evaluated)
-                            if (
-                                isinstance(evaluated.get("roi_pct"), (int, float))
-                                and evaluated["roi_pct"] >= settings.TARGET_ROI
-                            ):
-                                break
                         selected = choose_roi_candidate(
                             evaluated_run, settings.TARGET_ROI
                         )
@@ -706,20 +1072,21 @@ def main():
                         f"{sheet_tier_error}"
                     )
 
-                profitable_b2b_results = [
-                    tier for tier in sheet_tiers
-                    if tier["qty"] > 1 and tier["roi_pct"] >= settings.TARGET_ROI
-                ][:5]
-                preserve_existing_discounts = any(
-                    is_own_seller(tier.get("desc", "")) for tier in sheet_tiers
-                )
-                b2b_results = list(profitable_b2b_results)
-                if preserve_existing_discounts:
-                    b2b_results.append({"preserve_existing_discounts": True})
-                    logger.info(
-                        "Mega Mercato is present in a recorded price run; existing "
-                        "Seller Central quantity discounts will not be deleted or rewritten."
-                    )
+                b2b_results = []
+                for tier in sheet_tiers:
+                    if tier["qty"] <= 1:
+                        continue
+                    if (
+                        is_own_seller(tier.get("desc", ""))
+                        and tier["roi_pct"] >= settings.TARGET_ROI
+                    ):
+                        exact_tier = dict(tier)
+                        exact_tier["reapply_exact"] = True
+                        b2b_results.append(exact_tier)
+                    elif tier["roi_pct"] >= settings.TARGET_ROI:
+                        b2b_results.append(tier)
+                    if len(b2b_results) >= 5:
+                        break
 
                 # D. Restore and read back X:Y for quantity 1. This persisted
                 # sheet value is the only candidate allowed to change Standard Price.
@@ -771,23 +1138,79 @@ def main():
                     output_data["computed_margin_pct"] = ""
                     output_data["computed_roi_pct"] = ""
 
+                # Amazon requires every fixed quantity-discount price to be
+                # strictly lower than the Business Price. Filter against the
+                # exact price that will be sent for this listing.
+                business_price_limit = (
+                    price_to_push if decision == "UPDATE" else current_sc_price
+                )
+                valid_b2b_results = []
+                skipped_high_discount_count = 0
+                previous_tier_price = business_price_limit
+                previous_tier_qty = 1
+                for tier in sorted(
+                    b2b_results, key=lambda item: int(item.get("qty", 0))
+                ):
+                    try:
+                        tier_qty = int(tier["qty"])
+                        tier_price = float(tier["price"])
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    if (
+                        tier_qty <= previous_tier_qty
+                        or tier_price >= previous_tier_price
+                    ):
+                        skipped_high_discount_count += 1
+                        logger.info(
+                            "Skipping Qty %s discount at $%.2f: quantity must "
+                            "increase and price must be lower than the previous "
+                            "Business/discount price $%.2f.",
+                            tier_qty, tier_price, previous_tier_price,
+                        )
+                        continue
+                    valid_b2b_results.append(tier)
+                    previous_tier_qty = tier_qty
+                    previous_tier_price = tier_price
+                b2b_results = valid_b2b_results
+
                 if (
                     decision != "UPDATE"
-                    and profitable_b2b_results
-                    and not preserve_existing_discounts
+                    and b2b_results
                 ):
                     decision = "UPDATE"
                     price_to_push = current_sc_price
                     reason = (
                         f"Keep Standard Price at ${current_sc_price:.2f}; apply "
-                        f"{len(profitable_b2b_results)} profitable quantity discount(s) "
+                        f"{len(b2b_results)} profitable quantity discount(s) "
                         "read back from the sheet."
                     )
 
-                if decision == "UPDATE" and preserve_existing_discounts:
-                    reason += (
-                        " Mega Mercato owns a recorded quantity run, so all existing "
-                        "Seller Central discounts will be preserved unchanged."
+                if decision != "UPDATE" and unprofitable_mega_discount_seen:
+                    decision = "UPDATE"
+                    price_to_push = current_sc_price
+                    reason = (
+                        f"Keep Standard Price at ${current_sc_price:.2f}; remove "
+                        "Mega Mercato quantity discount(s) below 2% ROI"
+                    )
+                    if b2b_results:
+                        reason += (
+                            f" and apply {len(b2b_results)} profitable replacement "
+                            "discount(s) read back from the sheet."
+                        )
+                    else:
+                        reason += "; no profitable replacement quantity was found."
+                        # Clearing Business Price in Seller Central removes all
+                        # quantity discounts in one safe action. This marker is
+                        # consumed by the extension and is never treated as a tier.
+                        b2b_results.append({"remove_business_price": True})
+
+                if decision != "UPDATE" and skipped_high_discount_count:
+                    decision = "UPDATE"
+                    price_to_push = current_sc_price
+                    reason = (
+                        f"Keep Standard Price at ${current_sc_price:.2f}; skip "
+                        f"{skipped_high_discount_count} quantity discount(s) whose "
+                        "price was not lower than Business Price or the previous tier."
                     )
 
                 logger.info(
@@ -800,13 +1223,30 @@ def main():
 
                 inventory_ok = True
                 inventory_result = None
-                if seller_inventory_qty is not None:
+                combined_seller_update = (
+                    seller_inventory_qty is not None
+                    and decision == "UPDATE"
+                    and sheet_sync_ok
+                )
+                if seller_inventory_qty is not None and not combined_seller_update:
                     logger.info(
                         "Row %s phase 4/4: setting Seller Central FBM inventory to %s...",
                         row_idx,
                         seller_inventory_qty,
                     )
-                    if dry_run:
+                    if args.sheet_only:
+                        logger.info(
+                            "Sheet-only row %s: calculated FBM quantity is %s; "
+                            "Seller Central inventory remains unchanged.",
+                            row_idx,
+                            seller_inventory_qty,
+                        )
+                        inventory_result = {
+                            "status": "DRY_RUN_SKIPPED",
+                            "qty_after": seller_inventory_qty,
+                            "error_msg": "",
+                        }
+                    elif dry_run:
                         inventory_result = {
                             "status": "DRY_RUN_SKIPPED",
                             "qty_after": seller_inventory_qty,
@@ -822,7 +1262,7 @@ def main():
                     output_data["seller_central_qty_after"] = inventory_result.get(
                         "qty_after", seller_inventory_qty
                     )
-                    if inventory_ok and not dry_run:
+                    if inventory_ok and not dry_run and not args.sheet_only:
                         try:
                             sync_sheet_stock_status(
                                 sheets_writer,
@@ -840,11 +1280,28 @@ def main():
                 # F. Apply price/discount updates to Seller Central after inventory.
                 if not inventory_ok:
                     output_data["seller_central_price_after"] = current_sc_price
-                    output_data["update_status"] = "FAILED"
-                    output_data["error_message"] = str(
-                        inventory_result.get("error_msg") or "FBM inventory update failed"
-                    )
-                    row_pipeline_complete = False
+                    if seller_product_not_found(inventory_result):
+                        mark_seller_product_not_listed(sheets_writer, row)
+                        output_data["decision"] = "NOT_LISTED"
+                        output_data["decision_reason"] = "No product found"
+                        output_data["update_status"] = "NOT_LISTED"
+                        output_data["error_message"] = "No product found"
+                        row_pipeline_complete = True
+                    else:
+                        output_data["update_status"] = "FAILED"
+                        output_data["error_message"] = str(
+                            inventory_result.get("error_msg") or "FBM inventory update failed"
+                        )
+                        output_data["decision_reason"] = (
+                            f"Seller Central inventory update failed: "
+                            f"{output_data['error_message']}"
+                        )
+                        logger.error(
+                            "Row %s Seller Central inventory update failed: %s",
+                            row_idx,
+                            output_data["error_message"],
+                        )
+                        row_pipeline_complete = False
                 elif decision == "UPDATE":
                     if not sheet_sync_ok:
                         update_res = {
@@ -857,21 +1314,90 @@ def main():
                             ),
                         }
                     else:
-                        logger.info(
-                            "Row %s phase 4/4: applying verified sheet discounts in Seller Central...",
-                            row_idx,
+                        if combined_seller_update:
+                            logger.info(
+                                "Row %s phase 4/4: updating FBM quantity, Standard/Business "
+                                "Price, and verified discounts in one Seller Central ASIN search...",
+                                row_idx,
+                            )
+                        else:
+                            logger.info(
+                                "Row %s phase 4/4: applying Standard/Business Price and "
+                                "verified sheet discounts in Seller Central...",
+                                row_idx,
+                            )
+                        if args.sheet_only:
+                            logger.info(
+                                "Sheet-only row %s: sheet data is complete; skipping "
+                                "Standard Price, Business Price, inventory, and discount "
+                                "updates in Seller Central.",
+                                row_idx,
+                            )
+                            update_res = {
+                                "status": "DRY_RUN_SKIPPED",
+                                "price_before": current_sc_price,
+                                "price_after": current_sc_price,
+                                "qty_after": seller_inventory_qty,
+                                "error_msg": "",
+                            }
+                        else:
+                            update_res = updater.update_listing(
+                                asin,
+                                price_to_push,
+                                qty=seller_inventory_qty if combined_seller_update else None,
+                                driver=sc_driver,
+                                tiers_to_apply=b2b_results,
+                            )
+                    if combined_seller_update:
+                        output_data["seller_central_qty_after"] = update_res.get(
+                            "qty_after", seller_inventory_qty
                         )
-                        update_res = updater.update_listing(
-                            asin, price_to_push, driver=sc_driver, tiers_to_apply=b2b_results
+                        if (
+                            update_res.get("status") == "SUCCESS"
+                            and not dry_run
+                            and not args.sheet_only
+                        ):
+                            try:
+                                sync_sheet_stock_status(
+                                    sheets_writer,
+                                    row,
+                                    int(output_data["seller_central_qty_after"]),
+                                )
+                            except Exception as exc:
+                                update_res["status"] = "FAILED"
+                                update_res["error_msg"] = (
+                                    "Combined Seller Central update succeeded, but "
+                                    f"column I status sync failed: {exc}"
+                                )
+                    if seller_product_not_found(update_res):
+                        mark_seller_product_not_listed(sheets_writer, row)
+                        output_data["decision"] = "NOT_LISTED"
+                        output_data["decision_reason"] = "No product found"
+                        output_data["seller_central_price_after"] = current_sc_price
+                        output_data["seller_central_qty_after"] = None
+                        output_data["update_status"] = "NOT_LISTED"
+                        output_data["error_message"] = "No product found"
+                        row_pipeline_complete = True
+                    else:
+                        output_data["seller_central_price_after"] = update_res["price_after"]
+                        if seller_inventory_qty is None:
+                            output_data["seller_central_qty_after"] = update_res["qty_after"]
+                        output_data["update_status"] = update_res["status"]
+                        output_data["error_message"] = update_res["error_msg"]
+                        row_pipeline_complete = update_res["status"] in (
+                            "SUCCESS", "DRY_RUN_SKIPPED", "QUEUED_FLAT_FILE"
                         )
-                    output_data["seller_central_price_after"] = update_res["price_after"]
-                    if seller_inventory_qty is None:
-                        output_data["seller_central_qty_after"] = update_res["qty_after"]
-                    output_data["update_status"] = update_res["status"]
-                    output_data["error_message"] = update_res["error_msg"]
-                    row_pipeline_complete = update_res["status"] in (
-                        "SUCCESS", "DRY_RUN_SKIPPED", "QUEUED_FLAT_FILE"
-                    )
+                        if not row_pipeline_complete:
+                            output_data["decision_reason"] = (
+                                "Seller Central update failed: "
+                                f"{update_res.get('error_msg') or update_res.get('status')}"
+                            )
+                            logger.error(
+                                "Row %s Seller Central update failed [%s]: %s",
+                                row_idx,
+                                update_res.get("status"),
+                                update_res.get("error_msg") or "No error message returned",
+                            )
                 else:
                     # SKIP and review decisions are deliberately non-mutating.
                     output_data["seller_central_price_after"] = current_sc_price
@@ -910,6 +1436,14 @@ def main():
                 output_data["update_status"] = "FAILED"
                 output_data["error_message"] = scrape_res["error_msg"]
                 output_data["screenshot_link"] = scrape_res["screenshot_path"]
+
+            if args.sheet_only and row_pipeline_complete:
+                output_data["decision_reason"] = (
+                    f"Sheet only: SPR data and {len(sheet_tiers)} collected Amazon "
+                    "Business price run(s) were written to Google Sheets; Seller "
+                    "Central was not changed."
+                )
+                output_data["update_status"] = "DRY_RUN_SKIPPED"
 
             # F. Write log results back to the configured bot log range.
             try:

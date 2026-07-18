@@ -19,7 +19,9 @@ class ExtensionBridgeTests(unittest.TestCase):
 
         def submit():
             output["result"] = self.bridge.submit_scrape(
-                "B012345678", "https://www.amazon.com/dp/B012345678"
+                "B012345678",
+                "https://www.amazon.com/dp/B012345678",
+                max_quantity=7,
             )
 
         thread = threading.Thread(target=submit)
@@ -27,6 +29,7 @@ class ExtensionBridgeTests(unittest.TestCase):
 
         with urlopen(f"{self.base}/job", timeout=2) as response:
             job = json.load(response)
+        self.assertEqual(job["max_quantity"], 7)
         payload = json.dumps({
             "id": job["id"],
             "result": {"status": "SUCCESS", "price": 12.99},

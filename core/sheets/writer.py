@@ -70,8 +70,10 @@ class SheetsWriter:
     def write_stock_status(self, row_idx: int, status: str):
         """Write only the authorized stock-status cell in column I."""
         value = str(status or "").strip()
-        if value.casefold() not in ("", "out of stock"):
-            raise ValueError("Stock status may only be blank or 'out of stock'")
+        if value.casefold() not in ("", "out of stock", "not listed"):
+            raise ValueError(
+                "Stock status may only be blank, 'out of stock', or 'not listed'"
+            )
         range_name = f"{STOCK_STATUS_COL}{row_idx}:{STOCK_STATUS_COL}{row_idx}"
         self._validate_range(range_name, STOCK_STATUS_COL, STOCK_STATUS_COL)
         logger.info("Writing stock status to row %s: %r", row_idx, value)
@@ -100,6 +102,19 @@ class SheetsWriter:
         self._validate_range(range_name, BASE_PRICE_COL, BASE_PRICE_COL)
         logger.info("Writing base price to row %s: $%.2f", row_idx, price)
         self.sheet.update(range_name, [[round(float(price), 2)]])
+
+    def write_roi_base_price_formula(self, row_idx: int) -> str:
+        """Write the fixed ROI formula to N, changing only its S-row reference."""
+        range_name = f"{BASE_PRICE_COL}{row_idx}:{BASE_PRICE_COL}{row_idx}"
+        self._validate_range(range_name, BASE_PRICE_COL, BASE_PRICE_COL)
+        formula = f"=S{row_idx}*(0.9816+0.2184)"
+        logger.info("Writing ROI base-price formula to row %s: %s", row_idx, formula)
+        self.sheet.update(
+            range_name,
+            [[formula]],
+            value_input_option="USER_ENTERED",
+        )
+        return formula
 
     def write_b2b_tiers(self, row_idx: int, tiers_data: List[Dict[str, Any]]):
         """
@@ -151,7 +166,7 @@ class SheetsWriter:
 
     def write_row_results(self, row_idx: int, output_data: Dict[str, Any]):
         """
-        Writes bot logging outputs for a single row to BH:BX.
+        Writes run date, time, decision status, and Updated/Not Updated to BC:BF.
         """
         range_name = f"{START_WRITE_COL}{row_idx}:{END_WRITE_COL}{row_idx}"
         
