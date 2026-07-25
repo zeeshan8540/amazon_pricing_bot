@@ -91,8 +91,18 @@ class SheetsWriter:
             "Writing SPR metrics to row %s: Weight=%.4f LB, Cost=$%.2f",
             row_idx, weight_lbs, cost,
         )
-        self.sheet.update(weight_range, [[round(float(weight_lbs), 4)]])
-        self.sheet.update(cost_range, [[round(float(cost), 2)]])
+        # One batch request reduces per-minute write quota consumption and
+        # prevents a half-written weight/cost pair.
+        self.sheet.batch_update([
+            {
+                "range": weight_range,
+                "values": [[round(float(weight_lbs), 4)]],
+            },
+            {
+                "range": cost_range,
+                "values": [[round(float(cost), 2)]],
+            },
+        ])
 
     def write_base_price(self, row_idx: int, price: float):
         """Write the ROI-tested base price to column N only."""

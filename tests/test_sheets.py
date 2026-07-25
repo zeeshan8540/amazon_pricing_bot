@@ -1,6 +1,11 @@
 import unittest
+from unittest.mock import patch
+from gspread.exceptions import APIError
+from requests import Response
 from core.sheets.column_map import row_to_input_data, output_data_to_row_updates, parse_multiplier
 from core.sheets.writer import SheetsWriter
+from core.sheets.sheets_client import QuotaRetryHTTPClient
+from gspread.http_client import HTTPClient
 
 class MockSheetsClient:
     def __init__(self):
@@ -9,9 +14,13 @@ class MockSheetsClient:
 class MockSheet:
     def __init__(self):
         self.updates = []
+        self.batch_updates = []
 
     def update(self, range_name, values, **_kwargs):
         self.updates.append((range_name, values))
+
+    def batch_update(self, data, **_kwargs):
+        self.batch_updates.append(data)
 
     def get(self, range_name):
         if range_name == "X7:Y7":
@@ -28,6 +37,30 @@ class MockSheet:
         return [[]]
 
 class TestSheetsIntegration(unittest.TestCase):
+    def test_google_quota_error_is_retried_with_backoff(self):
+        response = Response()
+        response.status_code = 429
+        response._content = (
+            b'{"error":{"code":429,"message":"Quota exhausted",'
+            b'"status":"RESOURCE_EXHAUSTED"}}'
+        )
+        quota_error = APIError(response)
+        success = object()
+        client = QuotaRetryHTTPClient.__new__(QuotaRetryHTTPClient)
+
+        with patch.object(
+            HTTPClient,
+            "request",
+            side_effect=[quota_error, success],
+        ) as request, patch(
+            "core.sheets.sheets_client.time.sleep"
+        ) as sleep:
+            result = client.request("get", "https://example.invalid")
+
+        self.assertIs(result, success)
+        self.assertEqual(request.call_count, 2)
+        sleep.assert_called_once_with(2)
+
     def test_row_parsing(self):
         # We need a list representing columns A to N (14 items)
         row_vals = [""] * 14
@@ -76,6 +109,34 @@ class TestSheetsIntegration(unittest.TestCase):
         worklist = client.get_worklist(start_row=4)
 
         self.assertEqual([row["asin"] for row in worklist], ["B000000003"])
+
+    def test_worklist_limit_is_physical_range_before_filtering(self):
+        from core.sheets.sheets_client import SheetsClient
+
+        def make_row(asin, status="In Stock", restriction=""):
+            values = [""] * 14
+            values[2] = asin
+            values[6] = restriction
+            values[8] = status
+            values[13] = "10.00"
+            return values
+
+        client = SheetsClient.__new__(SheetsClient)
+        client.get_all_rows = lambda: [
+            [], [], [],
+            make_row("B000000001", restriction="Restricted"),  # row 4
+            make_row("B000000002"),                            # row 5
+            make_row("B000000003", status="Not Listed"),      # row 6
+            make_row("B000000004"),                            # row 7
+            make_row("B000000005"),                            # row 8, outside range
+        ]
+
+        worklist = client.get_worklist(start_row=4, limit=4)
+
+        self.assertEqual(
+            [row["asin"] for row in worklist],
+            ["B000000002", "B000000004"],
+        )
 
     def test_stock_worklist_includes_out_of_stock_and_low_stock_rows(self):
         from core.sheets.sheets_client import SheetsClient
@@ -200,11 +261,20 @@ class TestSheetsIntegration(unittest.TestCase):
         writer.write_base_price(7, 99.95)
         self.assertEqual(
             client.sheet.updates,
-            [
-                ("M7:M7", [[12.78]]),
-                ("R7:R7", [[238.86]]),
-                ("N7:N7", [[99.95]]),
-            ],
+            [("N7:N7", [[99.95]])],
+        )
+        self.assertEqual(
+            client.sheet.batch_updates,
+            [[
+                {
+                    "range": "M7:M7",
+                    "values": [[12.78]],
+                },
+                {
+                    "range": "R7:R7",
+                    "values": [[238.86]],
+                },
+            ]],
         )
 
     def test_roi_formula_changes_only_the_row_number_and_keeps_column_s(self):
