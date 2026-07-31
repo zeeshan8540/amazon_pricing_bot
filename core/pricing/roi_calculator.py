@@ -4,34 +4,39 @@ from typing import Dict, Any
 
 logger = logging.getLogger("bot.roi_calculator")
 
-def calculate_pricing_metrics(prime_cost: float, current_sc_price: float) -> Dict[str, Any]:
+def calculate_shipping_cost(weight_lbs: float, unit_cost: float) -> float:
+    """Calculates shipping cost based on weight and unit cost tiers."""
+    weight = max(0.0, float(weight_lbs or 0.0))
+    cost = max(0.0, float(unit_cost or 0.0))
+    
+    if weight <= 20.0:
+        base = 10.50
+    elif weight <= 50.0:
+        base = weight * 0.55
+    else:
+        base = weight * 0.60
+        
+    surcharge = 1.50 if cost <= 25.0 else 0.0
+    return base + surcharge
+
+def calculate_pricing_metrics(prime_cost: float, current_sc_price: float, weight_lbs: float = 0.0) -> Dict[str, Any]:
     """
-    Computes all standard ROI and margin metrics, and suggests a target price
-    to satisfy the configured target ROI.
+    Computes all standard ROI and margin metrics in local CPU memory without Google Sheets API delay.
     """
-    fee_pct = settings.AMAZON_REFERRAL_FEE_PCT / 100.0
-    shipping_cost = settings.SHIPPING_COST_PER_ITEM
-    target_roi_pct = settings.TARGET_ROI
+    fee_pct = getattr(settings, "AMAZON_REFERRAL_FEE_PCT", 15.0) / 100.0
+    shipping_cost = calculate_shipping_cost(weight_lbs, prime_cost)
+    target_roi_pct = getattr(settings, "TARGET_ROI", 2.0)
     target_roi = target_roi_pct / 100.0
 
-    # Total landed cost of goods
     total_cost = prime_cost + shipping_cost
-
-    # Amazon referral fee based on current SC price
     amazon_fee = current_sc_price * fee_pct
-
-    # Profit and ROI calculations for current state
     profit = current_sc_price - total_cost - amazon_fee
-    
+
     margin_pct = (profit / current_sc_price * 100.0) if current_sc_price > 0 else 0.0
     roi_pct = (profit / total_cost * 100.0) if total_cost > 0 else 0.0
 
-    # Solve for suggested Seller Central price to achieve TARGET_ROI:
-    # suggested_price * (1 - fee_pct) = total_cost * (1 + target_roi)
-    # suggested_price = (total_cost * (1 + target_roi)) / (1 - fee_pct)
     if fee_pct < 1.0:
         suggested_sc_price = (total_cost * (1 + target_roi)) / (1.0 - fee_pct)
-        # Round to 2 decimal places (standard currency)
         suggested_sc_price = round(suggested_sc_price, 2)
     else:
         suggested_sc_price = current_sc_price
@@ -41,5 +46,51 @@ def calculate_pricing_metrics(prime_cost: float, current_sc_price: float) -> Dic
         "current_profit": round(profit, 2),
         "computed_margin_pct": round(margin_pct, 2),
         "computed_roi_pct": round(roi_pct, 2),
-        "suggested_sc_price": suggested_sc_price
+        "suggested_sc_price": suggested_sc_price,
+        "shipping_cost": round(shipping_cost, 2)
+    }
+
+def calculate_quantity_tier_roi(
+    unit_selling_price: float,
+    unit_buy_cost: float,
+    weight_lbs: float,
+    quantity: int = 1,
+    fee_pct: float = 0.15
+) -> Dict[str, Any]:
+    """
+    Calculates quantity tier metrics in local CPU memory based on Book1.xlsx formulas.
+    """
+    qty = max(1, int(quantity or 1))
+    unit_price = max(0.0, float(unit_selling_price or 0.0))
+    unit_cost = max(0.0, float(unit_buy_cost or 0.0))
+    weight = max(0.0, float(weight_lbs or 0.0))
+    
+    total_weight = qty * weight
+    total_buy_cost = qty * unit_cost
+    total_revenue = qty * unit_price
+    
+    if total_weight <= 20.0:
+        tier_shipping = 10.50
+    elif total_weight <= 50.0:
+        tier_shipping = total_weight * 0.55
+    else:
+        tier_shipping = total_weight * 0.60
+        
+    if total_buy_cost <= 25.0:
+        tier_shipping += 1.50
+        
+    tier_total_landed_cost = tier_shipping + total_buy_cost
+    tier_profit = (total_revenue * (1.0 - fee_pct)) - tier_total_landed_cost
+    tier_roi_pct = (tier_profit / tier_total_landed_cost * 100.0) if tier_total_landed_cost > 0 else 0.0
+    tier_margin_pct = (tier_profit / total_revenue * 100.0) if total_revenue > 0 else 0.0
+
+    return {
+        "quantity": qty,
+        "total_revenue": round(total_revenue, 2),
+        "total_landed_cost": round(tier_total_landed_cost, 2),
+        "tier_profit": round(tier_profit, 2),
+        "tier_roi_pct": round(tier_roi_pct, 2),
+        "tier_margin_pct": round(tier_margin_pct, 2),
+        "computed_roi_pct": round(tier_roi_pct, 2),
+        "computed_margin_pct": round(tier_margin_pct, 2),
     }

@@ -88,6 +88,10 @@ def row_to_input_data(row_idx: int, row_values: List[Any]) -> Dict[str, Any]:
     price_val = get_val(COL_PRICE)
     price = parse_currency_to_float(price_val)
 
+    # Cost
+    cost_val = get_val(COL_COST)
+    cost = parse_currency_to_float(cost_val)
+
     # Multiplier
     mult_val = get_val(COL_MULTIPLIER, "x1")
     multiplier = parse_multiplier(mult_val)
@@ -103,6 +107,7 @@ def row_to_input_data(row_idx: int, row_values: List[Any]) -> Dict[str, Any]:
         "weight_lbs": parse_currency_to_float(get_val(COL_WEIGHT)),
         "multiplier": multiplier,
         "current_price": price,
+        "cost": cost,
     }
 
 def output_data_to_row_updates(output_data: Dict[str, Any]) -> List[Any]:

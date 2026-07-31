@@ -23,6 +23,7 @@ from core.inventory.restrictions import (
 from core.browser.seller_extension_bridge import SellerCentralExtensionBridgeSession
 from core.browser.seller_native_bridge import SellerCentralNativeBridgeSession
 from core.seller_central.extension_updater import SellerCentralExtensionUpdater
+from core.pricing.roi_calculator import calculate_pricing_metrics, calculate_quantity_tier_roi
 from core.pricing.rules_engine import evaluate_pricing_decision
 from core.pricing.quantity_limits import business_quantity_limit
 from core.pricing.quantity_runs import (
@@ -300,58 +301,58 @@ def sync_sheet_stock_status(sheets_writer, row, seller_quantity):
 
 
 def refresh_spr_financials(sheets_client, sheets_writer, row, stock, dry_run=False):
-    """Write SPR pack metrics and use the row's S-based formula when ROI is below 2%."""
+    """Write SPR pack metrics (M and R) to the sheet for logging. Price and ROI are
+    computed entirely in memory and never written to column N; the sheet formula
+    in N is intentionally left untouched so the bot never triggers recalculations."""
     multiplier = row["multiplier"]
     weight_lbs = round(stock["weight_lbs"] * multiplier, 4)
     cost = round(stock["unit_price"] * multiplier, 2)
     current_price = float(row["current_price"])
     if dry_run:
         logger.info(
-            "[DRY RUN] Would write row %s M=%.4f LB and R=$%.2f; "
-            "if column U is below 2%%, N%s would receive "
-            "=S%s*(0.9816+0.2184).",
-            row["row_idx"], weight_lbs, cost, row["row_idx"], row["row_idx"],
+            "[DRY RUN] Would write row %s M=%.4f LB and R=$%.2f to sheet "
+            "(logging only; column N is not modified).",
+            row["row_idx"], weight_lbs, cost,
         )
         return {"price": current_price, "price_changed": False, "weight_lbs": weight_lbs, "cost": cost}
 
+    # Write source weight (M) and cost (R) to sheet for logging/audit only.
     sheets_writer.write_source_metrics(row["row_idx"], weight_lbs, cost)
-    time.sleep(2.5)
-    current_roi = sheets_client.read_base_roi(row["row_idx"])
+    row["cost"] = cost
+    row["source_cost"] = cost
+    row["weight_lbs"] = weight_lbs
+
+    # All ROI and price decisions are made fully in memory.
+    metrics = calculate_pricing_metrics(cost, current_price, weight_lbs)
+    current_roi = metrics["computed_roi_pct"]
+
     if current_roi >= 2.0:
         logger.info(
-            "Row %s column U ROI is %.4f%%; column N remains $%.2f.",
+            "Row %s ROI is %.2f%% (in-memory); price $%.2f is kept as-is.",
             row["row_idx"], current_roi, current_price,
         )
         return {"price": current_price, "price_changed": False, "roi_pct": current_roi, "weight_lbs": weight_lbs, "cost": cost}
 
-    try:
-        formula = sheets_writer.write_roi_base_price_formula(row["row_idx"])
-        time.sleep(2.5)
-        solved_price = sheets_client.read_base_price(row["row_idx"])
-        if solved_price <= 0:
-            raise RuntimeError(
-                f"Column N{row['row_idx']} formula did not return a valid price"
-            )
-        verified_roi = sheets_client.read_base_roi(row["row_idx"])
-        if verified_roi < 2.0:
-            raise RuntimeError(
-                f"Column U verification remained below 2% ({verified_roi:.4f}%)"
-            )
-    except Exception:
-        sheets_writer.write_base_price(row["row_idx"], current_price)
-        raise
+    # ROI below target: solve minimum profitable price in memory (column N is NOT written).
+    solved_price = metrics["suggested_sc_price"]
+    if solved_price > 0 and solved_price != current_price:
+        row["current_price"] = solved_price
+        verified_metrics = calculate_pricing_metrics(cost, solved_price, weight_lbs)
+        verified_roi = verified_metrics["computed_roi_pct"]
+        logger.info(
+            "Row %s in-memory price adjusted from $%.2f to $%.2f (ROI=%.2f%%). "
+            "Column N is NOT modified; sheet formulas are untouched.",
+            row["row_idx"], current_price, solved_price, verified_roi,
+        )
+        return {
+            "price": solved_price,
+            "price_changed": True,
+            "roi_pct": verified_roi,
+            "weight_lbs": weight_lbs,
+            "cost": cost,
+        }
 
-    row["current_price"] = solved_price
-    logger.info(
-        "Row %s applied %s in column N: price changed from $%.2f to $%.2f; "
-        "column U ROI=%.4f%%.",
-        row["row_idx"], formula, current_price, solved_price, verified_roi,
-    )
-    return {
-        "price": solved_price,
-        "price_changed": round(solved_price, 2) != round(current_price, 2),
-        "roi_pct": verified_roi, "weight_lbs": weight_lbs, "cost": cost,
-    }
+    return {"price": current_price, "price_changed": False, "roi_pct": current_roi, "weight_lbs": weight_lbs, "cost": cost}
 
 
 def run_spr_sync(worklist, sheets_client, sheets_writer, dry_run=False):
@@ -978,24 +979,23 @@ def main():
                         2,
                     )
                     try:
-                        sheets_writer.write_pricing_inputs(row_idx, qty, target_price)
-                        logger.info(
-                            f"Checking ROI for Qty={qty}, competitor={competitor_price:.2f}, "
-                            f"target={target_price:.2f}. Waiting 2.5 seconds..."
-                        )
-                        time.sleep(2.5)
-                        recalc = sheets_client.read_recalculated_row_metrics(row_idx)
+                        unit_cost = float(row.get("cost") or row.get("source_cost") or row.get("prime_cost") or 0.0)
+                        weight = float(row.get("weight_lbs") or row.get("weight") or 0.0)
+                        if qty > 1:
+                            metrics = calculate_quantity_tier_roi(target_price, unit_cost, weight, qty)
+                        else:
+                            metrics = calculate_pricing_metrics(unit_cost, target_price, weight)
                         evaluated = {
                             "qty": qty,
                             "price": target_price,
-                            "roi_pct": recalc["roi_pct"],
-                            "margin_pct": recalc["margin_pct"],
+                            "roi_pct": metrics["computed_roi_pct"],
+                            "margin_pct": metrics["computed_margin_pct"],
                             "desc": desc,
                             "seller": seller,
                             "own_seller": own_seller,
                         }
                         logger.info(
-                            f"Recalculated ROI for Qty {qty}: {recalc['roi_pct']:.2f}%"
+                            f"Calculated in-memory ROI for Qty {qty} (Price ${target_price:.2f}, Cost ${unit_cost:.2f}): {metrics['computed_roi_pct']:.2f}%"
                         )
                     except Exception as tier_err:
                         logger.error(f"Failed to calculate ROI for Qty={qty}: {tier_err}")
@@ -1054,55 +1054,48 @@ def main():
                     elif selected:
                         selected_runs.append(selected)
 
-                # C. AI:BB contains at most five selected price runs. Every
-                # description includes its seller and terminal constant runs use ++.
-                sheet_tiers = []
+                # C. Write collected price runs to AI:BB for logging/audit only.
+                # ROI is already computed in memory; the sheet is NOT read back.
+                sheet_tiers = selected_runs[:5]  # use in-memory values directly
                 sheet_sync_ok = False
                 try:
                     logger.info(
-                        "Row %s phase 3/4: writing collected discounts to Google Sheets...",
+                        "Row %s phase 3/4: logging collected discounts to Google Sheets "
+                        "(log only; ROI is computed in memory, sheet is not read back)...",
                         row_idx,
                     )
-                    sheets_writer.write_b2b_tiers(row_idx, selected_runs[:5])
-                    sheet_tiers = sheets_client.read_written_offer_tiers(row_idx)
+                    sheets_writer.write_b2b_tiers(row_idx, sheet_tiers)
                     sheet_sync_ok = True
                 except Exception as sheet_tier_error:
                     logger.error(
-                        "Failed to persist/read collected offers in Google Sheets: "
+                        "Failed to log collected offers to Google Sheets: "
                         f"{sheet_tier_error}"
                     )
 
+                # D. Build b2b_results from in-memory evaluated runs (no sheet read-back).
                 b2b_results = []
                 for tier in sheet_tiers:
-                    if tier["qty"] <= 1:
+                    qty = tier.get("qty", 0)
+                    if not isinstance(qty, int) or qty <= 1:
+                        continue
+                    roi = tier.get("roi_pct", "")
+                    if not isinstance(roi, (int, float)):
                         continue
                     if (
                         is_own_seller(tier.get("desc", ""))
-                        and tier["roi_pct"] >= settings.TARGET_ROI
+                        and roi >= settings.TARGET_ROI
                     ):
                         exact_tier = dict(tier)
                         exact_tier["reapply_exact"] = True
                         b2b_results.append(exact_tier)
-                    elif tier["roi_pct"] >= settings.TARGET_ROI:
-                        b2b_results.append(tier)
+                    elif roi >= settings.TARGET_ROI:
+                        b2b_results.append(dict(tier))
                     if len(b2b_results) >= 5:
                         break
 
-                # D. Restore and read back X:Y for quantity 1. This persisted
-                # sheet value is the only candidate allowed to change Standard Price.
-                base_sheet_input = None
-                if base_result and not base_result.get("own_seller"):
-                    try:
-                        sheets_writer.write_pricing_inputs(
-                            row_idx, 1, base_result["price"]
-                        )
-                        time.sleep(1.0)
-                        base_sheet_input = sheets_client.read_pricing_inputs(row_idx)
-                    except Exception as restore_err:
-                        logger.error(f"Failed to restore/read quantity 1 inputs: {restore_err}")
-
-                # E. Decide Standard Price from quantity 1. Profitable bulk
-                # tiers may still be applied while leaving Standard Price unchanged.
+                # E. Decide Standard Price from quantity 1 in-memory base result.
+                # All ROI/margin values come from calculate_pricing_metrics; no
+                # sheet column (X, Y, U, N) is read for pricing decisions.
                 if base_result and base_result.get("own_seller"):
                     first_roi = 0.0
                     sheet_margin = 0.0
@@ -1115,15 +1108,10 @@ def main():
                     output_data["computed_cost_total"] = ""
                     output_data["computed_margin_pct"] = ""
                     output_data["computed_roi_pct"] = ""
-                elif (
-                    base_result
-                    and base_sheet_input
-                    and base_sheet_input["qty"] == 1
-                    and base_sheet_input["price"] > 0
-                ):
-                    first_roi = base_result["roi_pct"] if isinstance(base_result["roi_pct"], (int, float)) else 0.0
-                    sheet_margin = base_result["margin_pct"] if isinstance(base_result["margin_pct"], (int, float)) else 0.0
-                    first_target = base_sheet_input["price"]
+                elif base_result and base_result.get("price", 0) > 0:
+                    first_roi = base_result["roi_pct"] if isinstance(base_result.get("roi_pct"), (int, float)) else 0.0
+                    sheet_margin = base_result["margin_pct"] if isinstance(base_result.get("margin_pct"), (int, float)) else 0.0
+                    first_target = base_result["price"]
                     output_data["computed_cost_total"] = round(first_target * multiplier, 2)
                     output_data["computed_margin_pct"] = sheet_margin / 100.0
                     output_data["computed_roi_pct"] = first_roi / 100.0
@@ -1132,7 +1120,7 @@ def main():
                     )
                 else:
                     decision = "FLAG_FOR_REVIEW"
-                    reason = "Quantity 1 candidate was not safely persisted and read back from X:Y"
+                    reason = "Quantity 1 candidate price could not be computed in memory"
                     price_to_push = current_sc_price
                     output_data["computed_cost_total"] = ""
                     output_data["computed_margin_pct"] = ""
