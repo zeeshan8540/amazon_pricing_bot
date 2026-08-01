@@ -27,11 +27,10 @@ def evaluate_pricing_decision(
        - Target undercut price = competitor_price - $0.10.
        - If undercut price >= floor_price and has ROI >= 2.0%:
          - UPDATE to undercut price (or SKIP if already matching).
-       - If undercut price < floor_price (ROI < 2.0%):
-         - Always UPDATE to floor_price (making ROI exactly 2.0%).
-    3. If no competitor price exists:
-       - If current_sc_price < floor_price (ROI < 2.0%), UPDATE to floor_price.
-       - Else SKIP (keep current price).
+    3. If current price ALREADY has ROI >= 2.0% and no lower competitor undercut applies:
+       - SKIP (keep current price as-is; NEVER decrease price on products already above 2% ROI!).
+    4. If product is unprofitable (current ROI < 2.0%):
+       - Always UPDATE to floor_price (making ROI exactly 2.0%).
     """
     target_roi = getattr(settings, "TARGET_ROI", 2.0)  # 2.0%
     fee_pct = getattr(settings, "AMAZON_REFERRAL_FEE_PCT", 15.0) / 100.0  # 0.15
@@ -77,7 +76,11 @@ def evaluate_pricing_decision(
                 return "SKIP", f"Current price ${current_price:.2f} matches target price ${undercut_price:.2f} (Competitor - $0.10, ROI {undercut_roi:.2f}%)", current_price
             return "UPDATE", f"Target price ${undercut_price:.2f} undercuts competitor (${scraped_competitor_price:.2f}) by $0.10 with healthy ROI ({undercut_roi:.2f}%)", undercut_price
 
-    # 6. Unprofitable / Below 2% ROI: Always set to 2.0% ROI Floor Price!
+    # 6. If current price is ALREADY profitable (ROI >= 2.0%), DO NOT decrease price!
+    if current_roi >= target_roi and current_price >= floor_price:
+        return "SKIP", f"Current price ${current_price:.2f} already yields healthy ROI ({current_roi:.2f}%); keeping price as-is", current_price
+
+    # 7. Unprofitable / Below 2% ROI: Always set to 2.0% ROI Floor Price!
     target_price = floor_price
     if abs(current_price - target_price) < 0.01:
         return "SKIP", f"Current price ${current_price:.2f} is already at 2.0% ROI floor price (${floor_price:.2f})", current_price

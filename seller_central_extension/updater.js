@@ -650,9 +650,16 @@ async function runSellerCentralBridgeJob(job) {
         "input[id*='business' i], input[name*='business' i], " +
         "input[aria-label*='business price' i], input[placeholder*='business price' i]"
       ).filter((input) => visible(input) && !input.disabled && !input.readOnly);
+      if (!candidates.length && visiblePanel) {
+        candidates = deepQueryAll(
+          visiblePanel,
+          "input[type='text'], input[type='number'], input:not([type])"
+        ).filter((input) => visible(input) && !input.disabled && !input.readOnly && !/search/i.test(input.id || ""));
+      }
       if (!candidates.length) candidates = deepQueryAll(
         scope,
-        "input[type='text'][min='0']:not([max]), input[type='number'][min='0']:not([max])"
+        "input[type='text'][min='0']:not([max]), input[type='number'][min='0']:not([max]), " +
+        "input[id*='katal' i][type='text'], input[id*='katal' i][type='number']"
       ).filter((input) => visible(input) && !input.disabled && !input.readOnly);
       if (candidates.length >= 1) {
         const businessPrice = candidates[0];
@@ -953,7 +960,12 @@ async function runSellerCentralBridgeJob(job) {
     const clickedBusinessControl = String(businessLink.outerHTML || "").slice(0, 800);
     businessLink.scrollIntoView({block: "center", inline: "center"});
     businessLink.click();
-    const editor = await waitForBusinessEditor();
+    let editor = await waitForBusinessEditor(6000);
+    if (!editor) {
+      await sleep(400);
+      businessLink.click();
+      editor = await waitForBusinessEditor(10000);
+    }
     if (!editor) {
       const panelInputs = deepQueryAll(document, "input").filter(visible).map((input) => ({
         id: input.id || "",
