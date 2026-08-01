@@ -1093,38 +1093,19 @@ def main():
                     if len(b2b_results) >= 5:
                         break
 
-                # E. Decide Standard Price from quantity 1 in-memory base result.
-                # All ROI/margin values come from calculate_pricing_metrics; no
-                # sheet column (X, Y, U, N) is read for pricing decisions.
-                if base_result and base_result.get("own_seller"):
-                    first_roi = 0.0
-                    sheet_margin = 0.0
-                    decision = "SKIP"
-                    reason = (
-                        f"Quantity 1 Buy Box is {base_result['seller']} (our account); "
-                        "Standard Price will not be decreased."
-                    )
-                    price_to_push = current_sc_price
-                    output_data["computed_cost_total"] = ""
-                    output_data["computed_margin_pct"] = ""
-                    output_data["computed_roi_pct"] = ""
-                elif base_result and base_result.get("price", 0) > 0:
-                    first_roi = base_result["roi_pct"] if isinstance(base_result.get("roi_pct"), (int, float)) else 0.0
-                    sheet_margin = base_result["margin_pct"] if isinstance(base_result.get("margin_pct"), (int, float)) else 0.0
-                    first_target = base_result["price"]
-                    output_data["computed_cost_total"] = round(first_target * multiplier, 2)
-                    output_data["computed_margin_pct"] = sheet_margin / 100.0
-                    output_data["computed_roi_pct"] = first_roi / 100.0
-                    decision, reason, price_to_push = evaluate_pricing_decision(
-                        scraped_price, current_sc_price, first_roi, sheet_margin, first_target
-                    )
-                else:
-                    decision = "FLAG_FOR_REVIEW"
-                    reason = "Quantity 1 candidate price could not be computed in memory"
-                    price_to_push = current_sc_price
-                    output_data["computed_cost_total"] = ""
-                    output_data["computed_margin_pct"] = ""
-                    output_data["computed_roi_pct"] = ""
+                # E. Decide Standard Price using rules engine (always enforces 2% ROI floor if unprofitable)
+                unit_cost = float(row.get("cost") or row.get("source_cost") or row.get("prime_cost") or 0.0)
+                weight = float(row.get("weight_lbs") or row.get("weight") or 0.0)
+                own_seller_win = bool(base_result and base_result.get("own_seller"))
+
+                decision, reason, price_to_push = evaluate_pricing_decision(
+                    scraped_price, current_sc_price, unit_cost, weight, own_seller=own_seller_win
+                )
+
+                push_metrics = calculate_pricing_metrics(unit_cost, price_to_push, weight)
+                output_data["computed_cost_total"] = push_metrics["computed_cost_total"]
+                output_data["computed_margin_pct"] = push_metrics["computed_margin_pct"] / 100.0
+                output_data["computed_roi_pct"] = push_metrics["computed_roi_pct"] / 100.0
 
                 # Amazon requires every fixed quantity-discount price to be
                 # strictly lower than the Business Price. Filter against the

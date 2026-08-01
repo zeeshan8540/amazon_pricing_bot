@@ -1,6 +1,7 @@
 import logging
 import math
 from config.settings import settings
+from core.pricing.roi_calculator import calculate_pricing_metrics, calculate_shipping_cost
 from typing import Tuple
 
 logger = logging.getLogger("bot.rules_engine")
@@ -8,48 +9,81 @@ logger = logging.getLogger("bot.rules_engine")
 def evaluate_pricing_decision(
     scraped_competitor_price: float,
     current_sc_price: float,
-    sheet_roi: float,
-    sheet_margin: float,
-    target_price: float
+    unit_cost: float,
+    weight_lbs: float,
+    own_seller: bool = False,
 ) -> Tuple[str, str, float]:
     """
-    Decides whether to UPDATE, SKIP, or FLAG_FOR_REVIEW.
-    Applies the rule:
-        Target Price = Competitor Price - $0.10
-        Check: Recalculated Sheet ROI must be >= 2.0% (expressed as 2.0)
+    Evaluates pricing decision for Standard Price and Business Price:
+    - Target ROI is configured at settings.TARGET_ROI (default 2.0%).
+    - Landed Cost (Col S) = unit_cost + shipping_cost(weight_lbs, unit_cost).
+    - Floor Price (2.0% ROI) = round(Landed Cost * (1.02 / 0.85), 2) [formula: =S*(0.9816+0.2184)].
+    
+    Rules:
+    1. If own seller is at Buy Box (Mega Mercato):
+       - If current_sc_price < floor_price (ROI < 2.0%), UPDATE to floor_price.
+       - Else SKIP (keep current price).
+    2. If competitor price exists and is not own seller:
+       - Target undercut price = competitor_price - $0.10.
+       - If undercut price >= floor_price and has ROI >= 2.0%:
+         - UPDATE to undercut price (or SKIP if already matching).
+       - If undercut price < floor_price (ROI < 2.0%):
+         - Always UPDATE to floor_price (making ROI exactly 2.0%).
+    3. If no competitor price exists:
+       - If current_sc_price < floor_price (ROI < 2.0%), UPDATE to floor_price.
+       - Else SKIP (keep current price).
     """
-    target_roi = settings.TARGET_ROI  # 2.0 (for 2.0%)
-    min_margin = settings.MIN_MARGIN  # 1.6 (for 1.6%)
+    target_roi = getattr(settings, "TARGET_ROI", 2.0)  # 2.0%
+    fee_pct = getattr(settings, "AMAZON_REFERRAL_FEE_PCT", 15.0) / 100.0  # 0.15
 
-    values = (
-        scraped_competitor_price,
-        current_sc_price,
-        sheet_roi,
-        sheet_margin,
-        target_price,
+    cost = max(0.0, float(unit_cost or 0.0))
+    weight = max(0.0, float(weight_lbs or 0.0))
+    current_price = max(0.0, float(current_sc_price or 0.0))
+
+    if cost <= 0 or current_price <= 0:
+        return "FLAG_FOR_REVIEW", "Missing cost or current price", current_price
+
+    # 1. Compute Landed Cost (Column S formula: cost + shipping)
+    shipping = calculate_shipping_cost(weight, cost)
+    landed_cost = cost + shipping  # Column S
+
+    # 2. Compute 2.0% ROI Floor Price (=S * (1.02 / 0.85) = S * 1.2 = S * (0.9816+0.2184))
+    target_roi_frac = target_roi / 100.0
+    if fee_pct < 1.0:
+        floor_price = round((landed_cost * (1.0 + target_roi_frac)) / (1.0 - fee_pct), 2)
+    else:
+        floor_price = current_price
+
+    # 3. Check current price metrics
+    current_metrics = calculate_pricing_metrics(cost, current_price, weight)
+    current_roi = current_metrics["computed_roi_pct"]
+
+    # 4. If own seller is Buy Box winner
+    if own_seller:
+        if current_roi < target_roi or current_price < floor_price:
+            if abs(current_price - floor_price) < 0.01:
+                return "SKIP", f"Buy Box is our account; price ${current_price:.2f} already at 2.0% ROI floor (${floor_price:.2f})", current_price
+            return "UPDATE", f"Buy Box is our account but current ROI ({current_roi:.2f}%) is below 2.0%; updating price from ${current_price:.2f} to 2.0% ROI floor price ${floor_price:.2f} (=S*(0.9816+0.2184))", floor_price
+        return "SKIP", f"Buy Box is Mega Mercato (our account); keeping current price ${current_price:.2f} (ROI {current_roi:.2f}%)", current_price
+
+    # 5. If competitor price exists
+    if scraped_competitor_price > 0:
+        undercut_price = round(scraped_competitor_price - 0.10, 2)
+        undercut_metrics = calculate_pricing_metrics(cost, undercut_price, weight)
+        undercut_roi = undercut_metrics["computed_roi_pct"]
+
+        if undercut_roi >= target_roi and undercut_price >= floor_price:
+            if abs(current_price - undercut_price) < 0.01:
+                return "SKIP", f"Current price ${current_price:.2f} matches target price ${undercut_price:.2f} (Competitor - $0.10, ROI {undercut_roi:.2f}%)", current_price
+            return "UPDATE", f"Target price ${undercut_price:.2f} undercuts competitor (${scraped_competitor_price:.2f}) by $0.10 with healthy ROI ({undercut_roi:.2f}%)", undercut_price
+
+    # 6. Unprofitable / Below 2% ROI: Always set to 2.0% ROI Floor Price!
+    target_price = floor_price
+    if abs(current_price - target_price) < 0.01:
+        return "SKIP", f"Current price ${current_price:.2f} is already at 2.0% ROI floor price (${floor_price:.2f})", current_price
+
+    reason = (
+        f"Product ROI ({current_roi:.2f}%) is below 2.0%; updating price from "
+        f"${current_price:.2f} to 2.0% ROI floor price ${target_price:.2f} (=S*(0.9816+0.2184))."
     )
-    if not all(isinstance(value, (int, float)) and math.isfinite(value) for value in values):
-        return "FLAG_FOR_REVIEW", "Pricing inputs contain invalid numeric values", current_sc_price
-
-    if scraped_competitor_price <= 0 or target_price <= 0:
-        return "FLAG_FOR_REVIEW", "Scraped competitor price is invalid or zero", current_sc_price
-
-    if current_sc_price <= 0:
-        return "FLAG_FOR_REVIEW", "Current Seller Central price is invalid or zero", current_sc_price
-
-    # Check if target price achieves minimum ROI
-    if sheet_roi < target_roi:
-        reason = f"Unprofitable: Target price ${target_price:.2f} yields {sheet_roi:.2f}% ROI, below minimum target {target_roi:.1f}%"
-        return "FLAG_FOR_REVIEW", reason, current_sc_price
-
-    # If margin is below floor
-    if sheet_margin < min_margin:
-        reason = f"Unprofitable: Target price ${target_price:.2f} yields {sheet_margin:.2f}% margin, below minimum target {min_margin:.1f}%"
-        return "FLAG_FOR_REVIEW", reason, current_sc_price
-
-    # Check if current price is already identical to target price
-    if abs(current_sc_price - target_price) < 0.01:
-        return "SKIP", f"Current price ${current_sc_price:.2f} already matches target price ${target_price:.2f} (Competitor - $0.10)", current_sc_price
-
-    reason = f"Target price ${target_price:.2f} yields healthy ROI ({sheet_roi:.2f}%) and margin ({sheet_margin:.2f}%). Undercutting competitor (${scraped_competitor_price:.2f}) by $0.10."
     return "UPDATE", reason, target_price
