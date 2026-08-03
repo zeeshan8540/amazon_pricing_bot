@@ -1,4 +1,4 @@
-﻿async function runSellerCentralBridgeJob(job) {
+async function runSellerCentralBridgeJob(job) {
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const visible = (element) => {
     if (!element) return false;
@@ -1139,15 +1139,20 @@
       if (!await commitValue(businessPrice, targetPriceStr)) {
         return failed("Blank Business Price field did not accept the target price", priceBefore);
       }
-      businessPrice.dispatchEvent(new KeyboardEvent("keydown", {key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, composed: true}));
-      businessPrice.dispatchEvent(new KeyboardEvent("keypress", {key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, composed: true}));
-      businessPrice.dispatchEvent(new KeyboardEvent("keyup", {key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, composed: true}));
-      const parentKat = composedParent(businessPrice);
-      if (parentKat && parentKat !== businessPrice) {
-        parentKat.dispatchEvent(new KeyboardEvent("keydown", {key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, composed: true}));
-        parentKat.dispatchEvent(new KeyboardEvent("keyup", {key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, composed: true}));
+      // Propagate Enter key up the entire composed Katal ancestor chain so that
+      // the React/Katal UI re-renders and reveals the quantity-discount section.
+      const enterOpts = {key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, composed: true};
+      let ancestor = businessPrice;
+      for (let depth = 0; ancestor && depth < 8; depth += 1) {
+        ancestor.dispatchEvent(new KeyboardEvent("keydown", enterOpts));
+        ancestor.dispatchEvent(new KeyboardEvent("keypress", enterOpts));
+        ancestor.dispatchEvent(new KeyboardEvent("keyup", enterOpts));
+        ancestor = composedParent(ancestor);
       }
-      await sleep(800);
+      // Also blur the field — some Katal inputs only commit on blur
+      businessPrice.dispatchEvent(new Event("blur", {bubbles: true, composed: true}));
+      businessPrice.dispatchEvent(new Event("change", {bubbles: true, composed: true}));
+      await sleep(1200);
     }
 
     if (!removeBusinessPrice && requestedTiers.length && fixed) {
