@@ -19,41 +19,62 @@ async function runSellerCentralBridgeJob(job) {
   }
 
   function setValue(element, value) {
+    const target = String(value);
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
-    if (setter) setter.call(element, String(value));
-    else element.value = String(value);
-    element.dispatchEvent(new Event("input", {bubbles: true}));
-    element.dispatchEvent(new Event("change", {bubbles: true}));
+    if (setter) setter.call(element, target);
+    else element.value = target;
+
+    let host = element;
+    if (host.tagName.toLowerCase() === "input" && host.getRootNode && host.getRootNode().host) {
+      host = host.getRootNode().host;
+    }
+    if (host && host !== element && "value" in host) {
+      try { host.value = target; } catch (_) {}
+    }
+
+    element.dispatchEvent(new Event("input", {bubbles: true, composed: true}));
+    element.dispatchEvent(new Event("change", {bubbles: true, composed: true}));
+    if (host && host !== element) {
+      host.dispatchEvent(new Event("input", {bubbles: true, composed: true}));
+      host.dispatchEvent(new Event("change", {bubbles: true, composed: true}));
+    }
   }
 
   function fill(element, value) {
     element.focus();
     setValue(element, value);
-    element.dispatchEvent(new KeyboardEvent("keydown", {key: "Tab", code: "Tab", bubbles: true}));
+    element.dispatchEvent(new KeyboardEvent("keydown", {key: "Tab", code: "Tab", bubbles: true, composed: true}));
     element.blur();
   }
 
   async function commitValue(element, value) {
     const expected = String(value);
-    element.scrollIntoView({block: "center", inline: "center"});
-    element.focus();
-    element.click();
+    let host = element;
+    if (host.tagName.toLowerCase() === "input" && host.getRootNode && host.getRootNode().host) {
+      host = host.getRootNode().host;
+    }
+    element.scrollIntoView?.({block: "center", inline: "center"});
+    element.focus?.();
+    element.click?.();
     if (typeof element.select === "function") element.select();
     setValue(element, "");
     element.dispatchEvent(new InputEvent("beforeinput", {
-      bubbles: true, inputType: "insertText", data: expected,
+      bubbles: true, inputType: "insertText", data: expected, composed: true,
     }));
     setValue(element, expected);
     element.dispatchEvent(new InputEvent("input", {
-      bubbles: true, inputType: "insertText", data: expected,
+      bubbles: true, inputType: "insertText", data: expected, composed: true,
     }));
-    element.dispatchEvent(new KeyboardEvent("keyup", {
-      key: "Tab", code: "Tab", bubbles: true,
-    }));
-    element.blur();
-    element.dispatchEvent(new Event("blur", {bubbles: true}));
+    for (const targetNode of [element, host]) {
+      if (!targetNode) continue;
+      targetNode.dispatchEvent(new KeyboardEvent("keydown", {key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, composed: true}));
+      targetNode.dispatchEvent(new KeyboardEvent("keypress", {key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, composed: true}));
+      targetNode.dispatchEvent(new KeyboardEvent("keyup", {key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, composed: true}));
+    }
+    element.blur?.();
+    element.dispatchEvent(new Event("blur", {bubbles: true, composed: true}));
     await sleep(450);
-    return String(element.value || "") === expected;
+    return String(element.value || host?.value || "") === expected;
   }
 
   function parsePrice(element) {
