@@ -178,24 +178,30 @@ async function runSellerCentralBridgeJob(job) {
   function footerSaveControls(root = document) {
     const controls = deepQueryAll(
       root,
-      "kat-button[class*='FooterComponent-module__submitButton'], " +
-      "kat-button[class*='FooterComponent'], " +
-      "kat-button[type='submit'][label='Save changes'], " +
-      "kat-button[label='Save changes'], kat-button[label='Save'], " +
-      "button[type='submit'], button[id*='save' i]"
+      "kat-button[class*='submitButton'], " +
+      "kat-button[type='submit'], " +
+      "kat-button[label*='Save' i], " +
+      "button[type='submit'], " +
+      "button[id*='save' i]"
     ).filter((control) => {
       const label = compact(
         control.getAttribute?.("label") || control.getAttribute?.("aria-label") ||
         control.textContent
       ).toLowerCase();
-      const isFooter = String(control.className || "").includes("FooterComponent") ||
-        String(control.className || "").includes("submitButton");
-      const isSubmit = String(
-        control.getAttribute?.("type") || control.type
-      ).toLowerCase() === "submit";
-      return (visible(control) || visible(innerButton(control))) &&
-        (isFooter || (isSubmit && (label.includes("save") || label === "submit")) || label.includes("save changes"));
+      const cls = String(control.className || "").toLowerCase();
+
+      // Reject Cancel / Discard / Close buttons
+      if (label.includes("cancel") || label.includes("close") || label.includes("discard") || cls.includes("cancel")) {
+        return false;
+      }
+
+      const isSubmitClass = cls.includes("submitbutton");
+      const isSubmitType = String(control.getAttribute?.("type") || control.type).toLowerCase() === "submit";
+      const isSaveLabel = label.includes("save") || label === "submit";
+
+      return (visible(control) || visible(innerButton(control))) && (isSubmitClass || isSubmitType || isSaveLabel);
     });
+
     return [...new Set(controls)];
   }
 
