@@ -916,14 +916,20 @@ async function runSellerCentralBridgeJob(job) {
     }
 
     const priceSelectors = [
-      "input[id*='price']", "input.my-price-input",
-      "input[data-column='price']", "input[class*='price']",
+      "input[id*='price' i]", "input.my-price-input",
+      "input[data-column='price']", "input[class*='price' i]",
     ];
-    let standardPrice = queryVisible(row, priceSelectors);
+    let standardPrice = deepQueryAll(row, priceSelectors.join(", "))
+      .filter((input) => visible(input) && !input.disabled && !input.readOnly && !isSearchInput(input))[0] || null;
+
     if (!standardPrice) {
-      standardPrice = deepQueryAll(row,
-        "input[type='text'], input[type='number'], input:not([type])"
-      ).find((input) => visible(input) && /^\d+[.,]\d{2}$/.test(compact(input.value))) || null;
+      const side = sidePanel();
+      standardPrice = deepQueryAll(row, "input[type='text'], input[type='number'], input:not([type])")
+        .filter((input) => {
+          if (!visible(input) || input.disabled || input.readOnly || isSearchInput(input)) return false;
+          if (side && side.contains(input)) return false;
+          return /^\$?\s*\d+[.,]\d{2}$/.test(compact(input.value));
+        })[0] || null;
     }
     if (!standardPrice) return failed("Standard Price input not found in the matched row");
     const priceBefore = parsePrice(standardPrice);
