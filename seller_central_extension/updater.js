@@ -605,26 +605,50 @@ async function runSellerCentralBridgeJob(job) {
     );
   }
 
+  function isSearchInput(input) {
+    if (!input) return true;
+    const identity = `${input.id || ""} ${input.name || ""} ${input.placeholder || ""} ${input.getAttribute("aria-label") || ""} ${input.className || ""}`.toLowerCase();
+    return (
+      identity.includes("search") ||
+      identity.includes("query") ||
+      identity.includes("starrating") ||
+      input.id === "sc-search-field"
+    );
+  }
+
   function sidePanel() {
-    const selectors = [
-      "kat-panel-wrapper", "kat-panel", "kat-modal", "kat-side-sheet", "kat-drawer", "kat-dialog",
-      "[class*='ActionModal']", "[class*='ActionPanel']", "[class*='B2BInsights']",
-      "[role='dialog']", "[role='region']", "[class*='side-sheet']", "[class*='sideSheet']", "[class*='panel']"
-    ];
-    const elements = deepQueryAll(document, selectors.join(", ")).filter(visible);
-    for (const panel of elements) {
+    const candidates = deepQueryAll(
+      document,
+      "kat-panel-wrapper, kat-panel, kat-modal, kat-side-sheet, kat-drawer, kat-dialog, " +
+      "[class*='ActionModal'], [class*='ActionPanel'], [class*='B2BInsights'], " +
+      "[role='dialog'], [role='region'], [class*='side-sheet'], [class*='sideSheet'], [class*='panel']"
+    ).filter(visible);
+
+    for (const panel of candidates) {
+      const rect = panel.getBoundingClientRect?.() || panel.getClientRects?.()?.[0];
+      if (rect && rect.left < 200) continue;
       const allText = deepQueryAll(panel, "*")
         .map((child) => `${child.getAttribute?.("label") || ""} ${child.getAttribute?.("placeholder") || ""} ${child.textContent || ""}`)
         .join(" ")
         .toLowerCase();
       if (
-        allText.includes("business") || allText.includes("quantity discount") ||
-        allText.includes("tiered") || allText.includes("set") || allText.includes("fixed") ||
-        allText.includes("save changes")
+        allText.includes("business price") || allText.includes("business discount") ||
+        allText.includes("quantity discount") || allText.includes("tiered price")
       ) {
         return panel;
       }
     }
+
+    for (const element of deepQueryAll(document, "div, section, form, kat-modal, kat-panel")) {
+      if (!visible(element)) continue;
+      const rect = element.getBoundingClientRect?.() || element.getClientRects?.()?.[0];
+      if (!rect || rect.left < window.innerWidth * 0.35 || rect.width < 200) continue;
+      const text = compact(element.textContent).toLowerCase();
+      if (text.includes("business price") && (text.includes("usd") || text.includes("save changes") || text.includes("discount") || text.includes("eligible"))) {
+        return element;
+      }
+    }
+
     return null;
   }
 
@@ -642,8 +666,11 @@ async function runSellerCentralBridgeJob(job) {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       const visiblePanel = sidePanel();
-      const scope = visiblePanel || document;
-      const fixedRadios = deepQueryAll(scope,
+      if (!visiblePanel) {
+        await sleep(300);
+        continue;
+      }
+      const fixedRadios = deepQueryAll(visiblePanel,
         "input[type='radio'][value='FIXED'], " +
         "input[type='radio'][aria-label*='Fixed' i], " +
         "[role='radio'][value='FIXED'], [role='radio'][aria-label*='Fixed' i], " +
@@ -651,36 +678,24 @@ async function runSellerCentralBridgeJob(job) {
         "kat-radio-button[value='FIXED'], kat-radio-button[label*='Fixed' i], " +
         "[data-testid*='fixed' i]"
       ).filter(visible);
+
       let candidates = deepQueryAll(
-        scope,
+        visiblePanel,
         "input[id*='business' i], input[name*='business' i], " +
         "input[aria-label*='business price' i], input[placeholder*='business price' i]"
-      ).filter((input) => visible(input) && !input.disabled && !input.readOnly);
-      if (!candidates.length && visiblePanel) {
+      ).filter((input) => visible(input) && !input.disabled && !input.readOnly && !isSearchInput(input));
+
+      if (!candidates.length) {
         candidates = deepQueryAll(
           visiblePanel,
           "input[type='text'], input[type='number'], input:not([type])"
-        ).filter((input) => visible(input) && !input.disabled && !input.readOnly && !/search/i.test(input.id || "") && !/search/i.test(input.name || ""));
+        ).filter((input) => visible(input) && !input.disabled && !input.readOnly && !isSearchInput(input));
       }
-      if (!candidates.length) candidates = deepQueryAll(
-        scope,
-        "input[type='text'][min='0']:not([max]), input[type='number'][min='0']:not([max]), " +
-        "input[id*='katal' i][type='text'], input[id*='katal' i][type='number']"
-      ).filter((input) => visible(input) && !input.disabled && !input.readOnly && !/search/i.test(input.id || "") && !/search/i.test(input.name || ""));
+
       if (candidates.length >= 1) {
         const businessPrice = candidates[0];
         const fixed = fixedRadios[0] || null;
-        if (visiblePanel) return {panel: visiblePanel, businessPrice, fixed};
-
-        let panel = businessPrice;
-        for (let depth = 0; panel && depth < 20; depth += 1) {
-          const text = compact(panel.textContent).toLowerCase();
-          if (text.includes("business") || text.includes("quantity discount") || text.includes("save changes")) {
-            return {panel, businessPrice, fixed};
-          }
-          panel = composedParent(panel);
-        }
-        return {panel: visiblePanel || composedParent(businessPrice) || document, businessPrice, fixed};
+        return {panel: visiblePanel, businessPrice, fixed};
       }
       await sleep(300);
     }
