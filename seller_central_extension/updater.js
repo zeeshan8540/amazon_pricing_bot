@@ -1079,18 +1079,28 @@ async function runSellerCentralBridgeJob(job) {
       }
     }
     if (!removeBusinessPrice && requestedTiers.length) {
-      fixed = fixed || await waitForFixedPriceControl(panel);
-      if (!fixed) return failed("Fixed Price control not found before adding discounts", priceBefore);
-      if (!fixed.checked && fixed.getAttribute("aria-checked") !== "true") {
-        fixed.click();
-        await sleep(500);
-        const fixedEditor = await waitForBusinessEditor(6000);
-        if (!fixedEditor) {
-          return failed("Business Price editor disappeared after clicking Fixed Price", priceBefore);
+      fixed = fixed || await waitForFixedPriceControl(panel, 3000);
+      if (fixed) {
+        if (!fixed.checked && fixed.getAttribute("aria-checked") !== "true") {
+          fixed.click();
+          await sleep(500);
+          const fixedEditor = await waitForBusinessEditor(6000);
+          if (!fixedEditor) {
+            return failed("Business Price editor disappeared after clicking Fixed Price", priceBefore);
+          }
+          panel = fixedEditor.panel;
+          businessPrice = fixedEditor.businessPrice;
+          fixed = fixedEditor.fixed || fixed;
         }
-        panel = fixedEditor.panel;
-        businessPrice = fixedEditor.businessPrice;
-        fixed = fixedEditor.fixed || fixed;
+      } else {
+        const canAddTiers = Boolean(
+          addThresholdAction(panel) ||
+          thresholdInputs(panel).quantities.length > 0 ||
+          candidatesByText(panel, ["add threshold", "add tier", "add discount", "quantity discount", "add price"])
+        );
+        if (!canAddTiers) {
+          return failed("Quantity discount controls not found in Business Price editor", priceBefore);
+        }
       }
     }
     if (
