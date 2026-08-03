@@ -148,11 +148,19 @@ async function runSellerCentralBridgeJob(job) {
   function clickControl(control) {
     if (!control || controlDisabled(control)) return false;
     // KAT controls are Web Components. Clicking the host does not reliably
-    // invoke the real control in GoLogin, so click its shadow-DOM <button>.
+    // invoke the real control in GoLogin, so click both its shadow-DOM <button> and the host.
     const target = innerButton(control) || control;
     target.scrollIntoView({block: "center", inline: "center"});
     target.focus?.();
     target.click();
+    if (target !== control) {
+      try { control.click(); } catch (e) {}
+    }
+    const evtOpts = {bubbles: true, composed: true};
+    target.dispatchEvent(new Event("click", evtOpts));
+    if (target !== control) {
+      try { control.dispatchEvent(new Event("click", evtOpts)); } catch (e) {}
+    }
     return true;
   }
 
@@ -171,28 +179,24 @@ async function runSellerCentralBridgeJob(job) {
     const controls = deepQueryAll(
       root,
       "kat-button[class*='FooterComponent-module__submitButton'], " +
+      "kat-button[class*='FooterComponent'], " +
       "kat-button[type='submit'][label='Save changes'], " +
-      "kat-button[label='Save changes'], button[type='submit']"
+      "kat-button[label='Save changes'], kat-button[label='Save'], " +
+      "button[type='submit'], button[id*='save' i]"
     ).filter((control) => {
-      if (insideActionModal(control)) return false;
       const label = compact(
         control.getAttribute?.("label") || control.getAttribute?.("aria-label") ||
         control.textContent
       ).toLowerCase();
-      const isFooter = String(control.className || "").includes(
-        "FooterComponent-module__submitButton"
-      );
+      const isFooter = String(control.className || "").includes("FooterComponent") ||
+        String(control.className || "").includes("submitButton");
       const isSubmit = String(
         control.getAttribute?.("type") || control.type
       ).toLowerCase() === "submit";
       return (visible(control) || visible(innerButton(control))) &&
-        (isFooter || (isSubmit && label === "save changes"));
+        (isFooter || (isSubmit && (label.includes("save") || label === "submit")) || label.includes("save changes"));
     });
-    return [...new Set(controls)].sort((left, right) => {
-      const leftFooter = String(left.className || "").includes("FooterComponent") ? 1 : 0;
-      const rightFooter = String(right.className || "").includes("FooterComponent") ? 1 : 0;
-      return rightFooter - leftFooter;
-    });
+    return [...new Set(controls)];
   }
 
   function candidatesByText(root, patterns) {
@@ -764,19 +768,57 @@ async function runSellerCentralBridgeJob(job) {
     return null;
   }
 
+  function findFixedPriceControl(root = document) {
+    const selectors = [
+      "kat-radiobutton", "kat-radio-button", "kat-radio",
+      "input[type='radio']", "[role='radio']",
+      "label", "span", "div", "kat-label"
+    ];
+    const candidates = deepQueryAll(root, selectors.join(", ")).filter(visible);
+
+    // 1. Exact match for "fixed price" / "fixed-price" / "fixed"
+    for (const el of candidates) {
+      const text = compact(
+        el.getAttribute?.("label") || el.getAttribute?.("aria-label") ||
+        el.getAttribute?.("value") || el.textContent || ""
+      ).toLowerCase();
+      if (text === "fixed price" || text === "fixedprice" || text === "fixed-price" || text === "fixed") {
+        return el;
+      }
+    }
+
+    // 2. Contains "fixed price" or "fixed"
+    for (const el of candidates) {
+      const text = compact(
+        el.getAttribute?.("label") || el.getAttribute?.("aria-label") ||
+        el.getAttribute?.("value") || el.textContent || ""
+      ).toLowerCase();
+      if (text.includes("fixed price") || (text.includes("fixed") && !text.includes("prefix"))) {
+        return el;
+      }
+    }
+    return null;
+  }
+
   async function waitForFixedPriceControl(root = document, timeoutMs = 8000) {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      const fixed = deepQueryAll(root,
-        "input[type='radio'][value='FIXED'], " +
-        "input[type='radio'][aria-label*='Fixed' i], " +
-        "[role='radio'][value='FIXED'], [role='radio'][aria-label*='Fixed' i], " +
-        "kat-radiobutton[value='FIXED'], kat-radiobutton[label*='Fixed' i], " +
-        "kat-radio-button[value='FIXED'], kat-radio-button[label*='Fixed' i], " +
-        "[data-testid*='fixed' i]"
-      ).find(visible) || exactActionByText(root, ["fixed price", "fixed", "fixed-price"]) ||
-      candidatesByText(root, ["fixed price", "fixed"]);
-      if (fixed) return fixed;
+      const fixed = findFixedPriceControl(root);
+      if (fixed) {
+        // Thoroughly click host element and shadowRoot children
+        fixed.scrollIntoView({block: "center", inline: "center"});
+        fixed.click();
+        const innerNodes = deepQueryAll(fixed, "input, button, label, [role='radio'], span").filter(visible);
+        for (const inner of innerNodes) {
+          try { inner.click(); } catch(e) {}
+        }
+        const evtOpts = {bubbles: true, composed: true};
+        fixed.dispatchEvent(new Event("click", evtOpts));
+        fixed.dispatchEvent(new Event("change", evtOpts));
+        fixed.dispatchEvent(new Event("input", evtOpts));
+        await sleep(500);
+        return fixed;
+      }
 
       const addDiscountBtn = candidatesByText(root, [
         "add quantity discount", "add quantity discounts", "quantity discount",
@@ -1155,44 +1197,13 @@ async function runSellerCentralBridgeJob(job) {
       await sleep(1200);
     }
 
-    if (!removeBusinessPrice && requestedTiers.length && fixed) {
-      const isAlreadyFixed = Boolean(fixed.checked || fixed.getAttribute("aria-checked") === "true");
-      if (!isAlreadyFixed) {
-        fixed.click();
-        await sleep(500);
-      }
-    }
-
-    const refreshedEditor = await waitForBusinessEditor(4000);
-    if (refreshedEditor) {
-      panel = refreshedEditor.panel;
-      businessPrice = refreshedEditor.businessPrice;
-      fixed = refreshedEditor.fixed || fixed;
-    }
-    if (removeBusinessPrice && compact(businessPrice.value) !== "") {
-      if (!await commitValue(businessPrice, "")) {
-        return failed("Business Price was restored after clearing", priceBefore);
-      }
-    }
     if (!removeBusinessPrice && requestedTiers.length) {
-      fixed = fixed || await waitForFixedPriceControl(panel, 3000);
-      if (fixed) {
-        if (!fixed.checked && fixed.getAttribute("aria-checked") !== "true") {
-          fixed.click();
-          await sleep(500);
-          const fixedEditor = await waitForBusinessEditor(6000);
-          if (!fixedEditor) {
-            return failed("Business Price editor disappeared after clicking Fixed Price", priceBefore);
-          }
-          panel = fixedEditor.panel;
-          businessPrice = fixedEditor.businessPrice;
-          fixed = fixedEditor.fixed || fixed;
-        }
-      } else {
+      fixed = await waitForFixedPriceControl(document, 4000);
+      if (!fixed) {
         const canAddTiers = Boolean(
-          addThresholdAction(panel) ||
-          thresholdInputs(panel).quantities.length > 0 ||
-          candidatesByText(panel, ["add threshold", "add tier", "add discount", "quantity discount", "add price"])
+          addThresholdAction(document) ||
+          thresholdInputs(document).quantities.length > 0 ||
+          candidatesByText(document, ["add threshold", "add tier", "add discount", "quantity discount", "add price"])
         );
         if (!canAddTiers) {
           return failed("Quantity discount controls not found in Business Price editor", priceBefore);
