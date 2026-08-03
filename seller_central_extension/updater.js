@@ -1072,8 +1072,20 @@ async function runSellerCentralBridgeJob(job) {
       if (!await commitValue(businessPrice, "")) {
         return failed("Business Price field could not be cleared", priceBefore);
       }
-    } else if (!await commitValue(businessPrice, Number(job.price).toFixed(2))) {
-      return failed("Blank Business Price field did not accept the target price", priceBefore);
+    } else {
+      const targetPriceStr = Number(job.price).toFixed(2);
+      if (!await commitValue(businessPrice, targetPriceStr)) {
+        return failed("Blank Business Price field did not accept the target price", priceBefore);
+      }
+      businessPrice.dispatchEvent(new KeyboardEvent("keydown", {key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, composed: true}));
+      businessPrice.dispatchEvent(new KeyboardEvent("keypress", {key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, composed: true}));
+      businessPrice.dispatchEvent(new KeyboardEvent("keyup", {key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, composed: true}));
+      const parentKat = composedParent(businessPrice);
+      if (parentKat && parentKat !== businessPrice) {
+        parentKat.dispatchEvent(new KeyboardEvent("keydown", {key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, composed: true}));
+        parentKat.dispatchEvent(new KeyboardEvent("keyup", {key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, composed: true}));
+      }
+      await sleep(800);
     }
 
     if (!removeBusinessPrice && requestedTiers.length && fixed) {
