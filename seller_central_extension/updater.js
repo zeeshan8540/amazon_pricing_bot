@@ -683,10 +683,40 @@ async function runSellerCentralBridgeJob(job) {
     return null;
   }
 
+  function businessPriceEditorPanel() {
+    // The Business Price editor opens INSIDE the KAT-PANEL after "Set" is clicked.
+    // We identify it by requiring specific editor text like "USD", "Save changes",
+    // or "Fixed Price" to be present — NOT just the background promo copy.
+    const panels = deepQueryAll(
+      document,
+      "kat-panel, kat-panel-wrapper, kat-modal, kat-side-sheet, [role='dialog'], " +
+      "[class*='ActionModal'], [class*='B2BInsights']"
+    ).filter(visible);
+
+    for (const panel of panels) {
+      const rect = panel.getBoundingClientRect?.();
+      if (rect && rect.left < 200) continue;
+      const text = compact(panel.textContent).toLowerCase();
+      // Must contain editor-specific text, not just the promo copy
+      const isEditorOpen = (
+        text.includes("usd") ||
+        text.includes("save changes") ||
+        text.includes("fixed price") ||
+        text.includes("% off") ||
+        text.includes("quantity discount") ||
+        text.includes("add threshold") ||
+        text.includes("add a tier") ||
+        text.includes("business price") && text.includes("eligible")
+      );
+      if (isEditorOpen) return panel;
+    }
+    return null;
+  }
+
   async function waitForBusinessEditor(timeoutMs = 12000) {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      const visiblePanel = sidePanel();
+      const visiblePanel = businessPriceEditorPanel();
       if (!visiblePanel) {
         await sleep(300);
         continue;
@@ -700,6 +730,8 @@ async function runSellerCentralBridgeJob(job) {
         "[data-testid*='fixed' i]"
       ).filter(visible);
 
+      // Only match inputs that look like a price entry field — NOT inventory cell inputs
+      // (inventory cells have class CellInput-module, or are far to the right at x > 1200)
       let candidates = deepQueryAll(
         visiblePanel,
         "input[id*='business' i], input[name*='business' i], " +
@@ -710,7 +742,15 @@ async function runSellerCentralBridgeJob(job) {
         candidates = deepQueryAll(
           visiblePanel,
           "input[type='text'], input[type='number'], input:not([type])"
-        ).filter((input) => visible(input) && !input.disabled && !input.readOnly && !isSearchInput(input));
+        ).filter((input) => {
+          if (!visible(input) || input.disabled || input.readOnly || isSearchInput(input)) return false;
+          // Exclude inventory table price cells (CellInput-module class or far-right position)
+          const cls = (input.className || input.getAttribute?.("class") || "").toLowerCase();
+          if (cls.includes("cellinput") || cls.includes("cell-input")) return false;
+          const rect = input.getBoundingClientRect?.();
+          if (rect && rect.left > 1200) return false;
+          return true;
+        });
       }
 
       if (candidates.length >= 1) {
