@@ -1,6 +1,11 @@
 async function runSellerCentralBridgeJob(job) {
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-  const visible = (element) => Boolean(element && element.getClientRects().length);
+  const visible = (element) => {
+    if (!element) return false;
+    if (element.getClientRects().length > 0) return true;
+    const parent = composedParent(element);
+    return Boolean(parent && parent.getClientRects().length > 0);
+  };
   const compact = (value) => String(value || "").replace(/\s+/g, " ").trim();
 
   function failed(message, priceBefore = null) {
@@ -686,15 +691,29 @@ async function runSellerCentralBridgeJob(job) {
     return null;
   }
 
-  async function waitForFixedPriceControl(root = document, timeoutMs = 6000) {
+  async function waitForFixedPriceControl(root = document, timeoutMs = 8000) {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       const fixed = deepQueryAll(root,
         "input[type='radio'][value='FIXED'], " +
-        "input[type='radio'][aria-label='Fixed Price'], " +
-        "[role='radio'][value='FIXED'], [role='radio'][aria-label='Fixed Price']"
-      ).find(visible) || exactActionByText(root, ["fixed price"]);
+        "input[type='radio'][aria-label*='Fixed' i], " +
+        "[role='radio'][value='FIXED'], [role='radio'][aria-label*='Fixed' i], " +
+        "kat-radiobutton[value='FIXED'], kat-radiobutton[label*='Fixed' i], " +
+        "kat-radio-button[value='FIXED'], kat-radio-button[label*='Fixed' i], " +
+        "[data-testid*='fixed' i]"
+      ).find(visible) || exactActionByText(root, ["fixed price", "fixed", "fixed-price"]) ||
+      candidatesByText(root, ["fixed price", "fixed"]);
       if (fixed) return fixed;
+
+      const addDiscountBtn = candidatesByText(root, [
+        "add quantity discount", "add quantity discounts", "quantity discount",
+        "set quantity discount", "add discount", "add quantity prices"
+      ]);
+      if (addDiscountBtn) {
+        addDiscountBtn.click();
+        await sleep(350);
+      }
+
       await sleep(250);
     }
     return null;
