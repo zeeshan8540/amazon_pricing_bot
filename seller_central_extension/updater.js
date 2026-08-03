@@ -1056,19 +1056,19 @@ async function runSellerCentralBridgeJob(job) {
     }
 
     if (!removeBusinessPrice && requestedTiers.length && fixed) {
-      fixed.click();
-      await sleep(500);
+      const isAlreadyFixed = Boolean(fixed.checked || fixed.getAttribute("aria-checked") === "true");
+      if (!isAlreadyFixed) {
+        fixed.click();
+        await sleep(500);
+      }
     }
 
-    // Selecting Fixed Price can rerender a brand-new editor. Reacquire the
-    // blank/new Business Price field and verify the target survived.
-    const refreshedEditor = await waitForBusinessEditor(6000);
-    if (!refreshedEditor) {
-      return failed("Business Price editor disappeared after selecting Fixed Price", priceBefore);
+    const refreshedEditor = await waitForBusinessEditor(4000);
+    if (refreshedEditor) {
+      panel = refreshedEditor.panel;
+      businessPrice = refreshedEditor.businessPrice;
+      fixed = refreshedEditor.fixed || fixed;
     }
-    panel = refreshedEditor.panel;
-    businessPrice = refreshedEditor.businessPrice;
-    fixed = refreshedEditor.fixed;
     if (removeBusinessPrice && compact(businessPrice.value) !== "") {
       if (!await commitValue(businessPrice, "")) {
         return failed("Business Price was restored after clearing", priceBefore);
