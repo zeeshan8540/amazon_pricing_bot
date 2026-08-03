@@ -147,16 +147,19 @@ function connectNative() {
   }
 }
 
-chrome.alarms.create("sellerNativeReconnect", {periodInMinutes: 0.5});
-chrome.alarms.onAlarm.addListener(connectNative);
-chrome.runtime.onStartup.addListener(connectNative);
-chrome.runtime.onInstalled.addListener(connectNative);
+try {
+  chrome.alarms.create("sellerNativeReconnect", {periodInMinutes: 0.5});
+} catch (_) {}
+
+chrome.alarms.onAlarm.addListener(() => connectNative());
+chrome.runtime.onStartup.addListener(() => connectNative());
+chrome.runtime.onInstalled.addListener(() => connectNative());
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.type === "SELLER_BRIDGE_WAKE") connectNative();
   if (message?.type === "GET_NATIVE_STATUS") {
     chrome.storage.local.get(["nativeBridgeStatus", "nativeBridgeError"]).then((value) => {
       sendResponse(value);
-    });
+    }).catch(() => sendResponse({nativeBridgeStatus: "offline"}));
     return true;
   }
   return false;
