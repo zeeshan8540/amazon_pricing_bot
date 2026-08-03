@@ -1,4 +1,4 @@
-async function runSellerCentralBridgeJob(job) {
+﻿async function runSellerCentralBridgeJob(job) {
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const visible = (element) => {
     if (!element) return false;
@@ -684,31 +684,30 @@ async function runSellerCentralBridgeJob(job) {
   }
 
   function businessPriceEditorPanel() {
-    // The Business Price editor opens INSIDE the KAT-PANEL after "Set" is clicked.
-    // We identify it by requiring specific editor text like "USD", "Save changes",
-    // or "Fixed Price" to be present — NOT just the background promo copy.
-    const panels = deepQueryAll(
+    // After clicking "Set", Amazon renders an editor form inside the KAT-PANEL.
+    // The editor contains a "Save changes" footer button — that is the most
+    // reliable marker that the editor is open (it is NOT present in the promo view).
+    const allPanels = deepQueryAll(
       document,
       "kat-panel, kat-panel-wrapper, kat-modal, kat-side-sheet, [role='dialog'], " +
       "[class*='ActionModal'], [class*='B2BInsights']"
     ).filter(visible);
 
-    for (const panel of panels) {
+    for (const panel of allPanels) {
       const rect = panel.getBoundingClientRect?.();
       if (rect && rect.left < 200) continue;
-      const text = compact(panel.textContent).toLowerCase();
-      // Must contain editor-specific text, not just the promo copy
-      const isEditorOpen = (
-        text.includes("usd") ||
-        text.includes("save changes") ||
-        text.includes("fixed price") ||
-        text.includes("% off") ||
-        text.includes("quantity discount") ||
-        text.includes("add threshold") ||
-        text.includes("add a tier") ||
-        text.includes("business price") && text.includes("eligible")
-      );
-      if (isEditorOpen) return panel;
+
+      // "Save changes" button is ONLY present when the editor form is open
+      const hasSaveBtn = deepQueryAll(panel,
+        "kat-button[label='Save changes'], button[type='submit'], " +
+        "kat-button[type='submit'], [class*='FooterComponent']"
+      ).some(visible);
+      if (hasSaveBtn) return panel;
+
+      // Also match by "USD" label appearing next to a price input
+      const hasUSDLabel = deepQueryAll(panel, "span, label, div")
+        .some((el) => visible(el) && compact(el.textContent).toUpperCase() === "USD");
+      if (hasUSDLabel) return panel;
     }
     return null;
   }
@@ -721,6 +720,9 @@ async function runSellerCentralBridgeJob(job) {
         await sleep(300);
         continue;
       }
+      const panelRect = visiblePanel.getBoundingClientRect?.() || {};
+      const panelLeft = panelRect.left || 0;
+
       const fixedRadios = deepQueryAll(visiblePanel,
         "input[type='radio'][value='FIXED'], " +
         "input[type='radio'][aria-label*='Fixed' i], " +
@@ -730,25 +732,24 @@ async function runSellerCentralBridgeJob(job) {
         "[data-testid*='fixed' i]"
       ).filter(visible);
 
-      // Only match inputs that look like a price entry field — NOT inventory cell inputs
-      // (inventory cells have class CellInput-module, or are far to the right at x > 1200)
+      // Priority 1: named/labelled business price input
       let candidates = deepQueryAll(
         visiblePanel,
         "input[id*='business' i], input[name*='business' i], " +
         "input[aria-label*='business price' i], input[placeholder*='business price' i]"
       ).filter((input) => visible(input) && !input.disabled && !input.readOnly && !isSearchInput(input));
 
+      // Priority 2: any text/number input inside the panel bounds and not a CellInput
       if (!candidates.length) {
         candidates = deepQueryAll(
           visiblePanel,
           "input[type='text'], input[type='number'], input:not([type])"
         ).filter((input) => {
           if (!visible(input) || input.disabled || input.readOnly || isSearchInput(input)) return false;
-          // Exclude inventory table price cells (CellInput-module class or far-right position)
           const cls = (input.className || input.getAttribute?.("class") || "").toLowerCase();
           if (cls.includes("cellinput") || cls.includes("cell-input")) return false;
           const rect = input.getBoundingClientRect?.();
-          if (rect && rect.left > 1200) return false;
+          if (rect && panelLeft > 0 && rect.left < panelLeft) return false;
           return true;
         });
       }
