@@ -606,28 +606,26 @@ async function runSellerCentralBridgeJob(job) {
   }
 
   function sidePanel() {
-    const exactWrapper = deepQueryAll(
-      document,
-      "kat-panel-wrapper[data-testid='kat-panel-wrapper-B2BInsightsActionPanel']"
-    ).find(visible);
-    if (exactWrapper) return exactWrapper;
-
-    const candidates = [];
-    for (const selector of [
-      "kat-panel[data-testid='kat-panel-B2BInsightsActionPanel']",
-      "kat-side-sheet", "[role='dialog']",
-      "[class*='side-sheet']", "[class*='sideSheet']",
-    ]) {
-      candidates.push(...deepQueryAll(document, selector));
+    const selectors = [
+      "kat-panel-wrapper", "kat-panel", "kat-modal", "kat-side-sheet", "kat-drawer", "kat-dialog",
+      "[class*='ActionModal']", "[class*='ActionPanel']", "[class*='B2BInsights']",
+      "[role='dialog']", "[role='region']", "[class*='side-sheet']", "[class*='sideSheet']", "[class*='panel']"
+    ];
+    const elements = deepQueryAll(document, selectors.join(", ")).filter(visible);
+    for (const panel of elements) {
+      const allText = deepQueryAll(panel, "*")
+        .map((child) => `${child.getAttribute?.("label") || ""} ${child.getAttribute?.("placeholder") || ""} ${child.textContent || ""}`)
+        .join(" ")
+        .toLowerCase();
+      if (
+        allText.includes("business") || allText.includes("quantity discount") ||
+        allText.includes("tiered") || allText.includes("set") || allText.includes("fixed") ||
+        allText.includes("save changes")
+      ) {
+        return panel;
+      }
     }
-    const unique = [...new Set(candidates)].filter(visible);
-    return unique.find((panel) => {
-      const text = compact(panel.textContent).toLowerCase();
-      const label = compact(
-        panel.getAttribute?.("label") || panel.getAttribute?.("aria-label")
-      ).toLowerCase();
-      return `${label} ${text}`.includes("business price");
-    }) || null;
+    return null;
   }
 
   async function waitForPanel(timeoutMs = 12000) {
@@ -647,8 +645,11 @@ async function runSellerCentralBridgeJob(job) {
       const scope = visiblePanel || document;
       const fixedRadios = deepQueryAll(scope,
         "input[type='radio'][value='FIXED'], " +
-        "input[type='radio'][aria-label='Fixed Price'], " +
-        "[role='radio'][value='FIXED'], [role='radio'][aria-label='Fixed Price']"
+        "input[type='radio'][aria-label*='Fixed' i], " +
+        "[role='radio'][value='FIXED'], [role='radio'][aria-label*='Fixed' i], " +
+        "kat-radiobutton[value='FIXED'], kat-radiobutton[label*='Fixed' i], " +
+        "kat-radio-button[value='FIXED'], kat-radio-button[label*='Fixed' i], " +
+        "[data-testid*='fixed' i]"
       ).filter(visible);
       let candidates = deepQueryAll(
         scope,
@@ -659,32 +660,27 @@ async function runSellerCentralBridgeJob(job) {
         candidates = deepQueryAll(
           visiblePanel,
           "input[type='text'], input[type='number'], input:not([type])"
-        ).filter((input) => visible(input) && !input.disabled && !input.readOnly && !/search/i.test(input.id || ""));
+        ).filter((input) => visible(input) && !input.disabled && !input.readOnly && !/search/i.test(input.id || "") && !/search/i.test(input.name || ""));
       }
       if (!candidates.length) candidates = deepQueryAll(
         scope,
         "input[type='text'][min='0']:not([max]), input[type='number'][min='0']:not([max]), " +
         "input[id*='katal' i][type='text'], input[id*='katal' i][type='number']"
-      ).filter((input) => visible(input) && !input.disabled && !input.readOnly);
+      ).filter((input) => visible(input) && !input.disabled && !input.readOnly && !/search/i.test(input.id || "") && !/search/i.test(input.name || ""));
       if (candidates.length >= 1) {
         const businessPrice = candidates[0];
-        // Seller Central sometimes mounts the Business Price input before its
-        // Fixed Price radio. The input is still unambiguous: it is the only
-        // editable text/number field with min=0 and no max in the side panel.
-        // Do not block setting Business Price merely because that optional
-        // radio has not mounted yet.
         const fixed = fixedRadios[0] || null;
         if (visiblePanel) return {panel: visiblePanel, businessPrice, fixed};
 
         let panel = businessPrice;
         for (let depth = 0; panel && depth < 20; depth += 1) {
           const text = compact(panel.textContent).toLowerCase();
-          if (text.includes("business price") && text.includes("quantity discount")) {
+          if (text.includes("business") || text.includes("quantity discount") || text.includes("save changes")) {
             return {panel, businessPrice, fixed};
           }
           panel = composedParent(panel);
         }
-        return {panel: visiblePanel || document, businessPrice, fixed};
+        return {panel: visiblePanel || composedParent(businessPrice) || document, businessPrice, fixed};
       }
       await sleep(300);
     }
