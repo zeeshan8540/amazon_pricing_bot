@@ -683,7 +683,7 @@ async function runSellerCentralBridgeJob(job) {
     return null;
   }
 
-  async function waitForPanel(timeoutMs = 12000) {
+  async function waitForPanel(timeoutMs = 240000) {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       const panel = sidePanel();
@@ -694,13 +694,13 @@ async function runSellerCentralBridgeJob(job) {
   }
 
   function businessPriceEditorPanel() {
-    // After clicking "Set", Amazon renders an editor form inside the KAT-PANEL.
-    // The editor contains a "Save changes" footer button — that is the most
-    // reliable marker that the editor is open (it is NOT present in the promo view).
+    const side = sidePanel();
+    if (side && visible(side)) return side;
+
     const allPanels = deepQueryAll(
       document,
       "kat-panel, kat-panel-wrapper, kat-modal, kat-side-sheet, [role='dialog'], " +
-      "[class*='ActionModal'], [class*='B2BInsights']"
+      "[class*='ActionModal'], [class*='B2BInsights'], [class*='side-sheet' i]"
     ).filter(visible);
 
     for (const panel of allPanels) {
@@ -722,7 +722,7 @@ async function runSellerCentralBridgeJob(job) {
     return null;
   }
 
-  async function waitForBusinessEditor(timeoutMs = 12000) {
+  async function waitForBusinessEditor(timeoutMs = 240000) {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       const visiblePanel = businessPriceEditorPanel();
@@ -1105,12 +1105,11 @@ async function runSellerCentralBridgeJob(job) {
     if (!businessLink) return failed("Business Price link not found", priceBefore);
     const clickedBusinessControl = String(businessLink.outerHTML || "").slice(0, 800);
     businessLink.scrollIntoView({block: "center", inline: "center"});
-    businessLink.click();
-    let editor = await waitForBusinessEditor(6000);
+    let editor = await waitForBusinessEditor(240000);
     if (!editor) {
-      await sleep(400);
+      await sleep(1000);
       businessLink.click();
-      editor = await waitForBusinessEditor(10000);
+      editor = await waitForBusinessEditor(240000);
     }
     if (!editor) {
       const panelInputs = deepQueryAll(document, "input").filter(visible).map((input) => ({
