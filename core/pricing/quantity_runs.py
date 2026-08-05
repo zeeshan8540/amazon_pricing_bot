@@ -1,8 +1,9 @@
+import os
 from typing import Any, Dict, List
 
 
 def is_own_seller(seller: str) -> bool:
-    return "mega mercato" in str(seller or "").lower()
+    return os.getenv("OWN_SELLER_NAME", "Mega Mercato").strip().lower() in str(seller or "").lower()
 
 
 def group_quantity_observations(
@@ -73,14 +74,14 @@ def group_quantity_observations(
 
 
 def choose_roi_candidate(evaluated: List[Dict[str, Any]], minimum_roi: float):
-    """Choose the earliest profitable quantity, otherwise the highest observed ROI."""
-    valid = [item for item in evaluated if isinstance(item.get("roi_pct"), (int, float))]
-    if not valid:
-        return None
-    for item in valid:
-        if item["roi_pct"] >= minimum_roi:
+    """Choose the earliest profitable quantity meeting minimum_roi; never return an unprofitable tier."""
+    for item in evaluated:
+        if (
+            isinstance(item.get("roi_pct"), (int, float))
+            and item["roi_pct"] >= minimum_roi
+        ):
             return item
-    return max(valid, key=lambda item: item["roi_pct"])
+    return None
 
 
 def choose_profitable_candidate(
@@ -94,3 +95,4 @@ def choose_profitable_candidate(
         ):
             return item
     return None
+
