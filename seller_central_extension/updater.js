@@ -1316,7 +1316,7 @@ async function runSellerCentralBridgeJob(job) {
       }
     }
 
-    let save = await waitForEnabledSave(panel);
+    let save = await waitForEnabledSave(panel, 1500);
     if (!save && tiers.length) {
       // A newly mounted KAT row can occasionally miss its first synthetic
       // change. Recommit the visible values once, then wait for validation.
@@ -1328,7 +1328,7 @@ async function runSellerCentralBridgeJob(job) {
         if (fields.quantities[index]) await commitValue(fields.quantities[index], tiers[index].qty);
         if (prices[index]) await commitValue(prices[index], Number(tiers[index].price).toFixed(2));
       }
-      save = await waitForEnabledSave(panel, 6000);
+      save = await waitForEnabledSave(panel, 2000);
     }
     if (!save) {
       const detected = footerSaveControls(document);
@@ -1340,6 +1340,13 @@ async function runSellerCentralBridgeJob(job) {
           return ["required", "invalid", "must be", "please enter", "cannot be"]
             .some((phrase) => normalized.includes(phrase));
         }).slice(0, 4);
+
+      const currentBp = parsePrice(businessPrice);
+      const bpMatches = removeBusinessPrice ? compact(businessPrice.value) === "" : Math.abs(currentBp - Number(job.price)) < 0.01;
+      if (bpMatches && validationMessages.length === 0) {
+        return successfulNoChange();
+      }
+
       if (
         detected.length > 0 && detected.every(controlDisabled) &&
         validationMessages.length === 0

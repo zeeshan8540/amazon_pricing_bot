@@ -60,9 +60,12 @@ def evaluate_pricing_decision(
     # 4. If own seller is Buy Box winner
     if own_seller:
         if current_roi < target_roi or current_price < floor_price:
-            if abs(current_price - floor_price) < 0.01:
-                return "SKIP", f"Buy Box is our account; price ${current_price:.2f} already at 2.0% ROI floor (${floor_price:.2f})", current_price
-            return "UPDATE", f"Buy Box is our account but current ROI ({current_roi:.2f}%) is below 2.0%; updating price from ${current_price:.2f} to 2.0% ROI floor price ${floor_price:.2f} (=S*(0.9816+0.2184))", floor_price
+            target_price = floor_price
+            reason = (
+                f"Updating base price to ${target_price:.2f} and Business price to ${target_price:.2f} "
+                f"(2.0% ROI floor price = S*(0.9816+0.2184))."
+            )
+            return "UPDATE", reason, target_price
         return "SKIP", f"Buy Box is Mega Mercato (our account); keeping current price ${current_price:.2f} (ROI {current_roi:.2f}%)", current_price
 
     # 5. If competitor price exists
@@ -82,11 +85,8 @@ def evaluate_pricing_decision(
 
     # 7. Unprofitable / Below 2% ROI: Always set to 2.0% ROI Floor Price!
     target_price = floor_price
-    if abs(current_price - target_price) < 0.01:
-        return "SKIP", f"Current price ${current_price:.2f} is already at 2.0% ROI floor price (${floor_price:.2f})", current_price
-
     reason = (
-        f"Product ROI ({current_roi:.2f}%) is below 2.0%; updating price from "
-        f"${current_price:.2f} to 2.0% ROI floor price ${target_price:.2f} (=S*(0.9816+0.2184))."
+        f"Updating base price to ${target_price:.2f} and Business price to ${target_price:.2f} "
+        f"(2.0% ROI floor price = S*(0.9816+0.2184))."
     )
     return "UPDATE", reason, target_price
