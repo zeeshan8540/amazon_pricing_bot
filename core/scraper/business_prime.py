@@ -423,6 +423,9 @@ class BusinessPrimeScraper:
                                     }
                                     all_ranges.append(current_tier)
                                     logger.info(f"Price Change in Side Panel at Qty {qty}: ${price:.2f} by '{seller}'")
+                                    if len(all_ranges) - 1 >= 5:
+                                        logger.info(f"Reached 5 price changes in side panel at Qty {qty}; stopping quantity check early.")
+                                        break
                     except Exception as loop_err:
                         logger.warning(f"Error checking Qty {qty} in side panel: {loop_err}")
 
@@ -530,6 +533,9 @@ class BusinessPrimeScraper:
                                         }
                                         all_ranges.append(current_tier)
                                         logger.info(f"Price Change (Fallback): Qty {qty} = ${price:.2f} by '{seller}'")
+                                        if len(all_ranges) - 1 >= 5:
+                                            logger.info(f"Reached 5 price changes (Fallback) at Qty {qty}; stopping quantity check early.")
+                                            break
                                 continue
                         except Exception:
                             pass
@@ -563,6 +569,9 @@ class BusinessPrimeScraper:
                                 }
                                 all_ranges.append(current_tier)
                                 logger.info(f"Price Change Detected at Qty {qty}: ${price:.2f} by '{seller}'")
+                                if len(all_ranges) - 1 >= 5:
+                                    logger.info(f"Reached 5 price changes at Qty {qty}; stopping quantity check early.")
+                                    break
                     except Exception as loop_err:
                         logger.warning(f"Error checking Qty {qty}: {loop_err}")
 
