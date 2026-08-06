@@ -1271,7 +1271,7 @@ def main():
                             output_data["error_message"],
                         )
                         row_pipeline_complete = False
-                elif decision == "UPDATE":
+                elif decision in ("UPDATE", "SKIP"):
                     if not sheet_sync_ok:
                         update_res = {
                             "status": "FAILED",
