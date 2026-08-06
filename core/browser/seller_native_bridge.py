@@ -1,4 +1,4 @@
-import json
+﻿import json
 import logging
 import os
 import time
@@ -17,7 +17,7 @@ class SellerCentralNativeBridgeSession:
 
     def __init__(self, state_dir: Optional[Path] = None, timeout=None):
         project_root = Path(__file__).resolve().parents[2]
-        self.state_dir = Path(state_dir or project_root / "state" / "seller_native")
+        self.state_dir = Path(state_dir or os.getenv("MERCATO_SELLER_STATE_DIR") or project_root / "state" / "seller_native")
         self.timeout = timeout if timeout is not None else settings.SELLER_EXTENSION_TIMEOUT
         self.job_path = self.state_dir / "job.json"
         self.result_path = self.state_dir / "result.json"
@@ -189,3 +189,4 @@ class SellerCentralNativeBridgeSession:
                     pass
         self.active_job_id = None
         logger.info("Seller Central native bridge stopped.")
+
