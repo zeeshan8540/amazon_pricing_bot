@@ -50,12 +50,37 @@ class SheetsWriter:
                 f"This operation is restricted to {allowed_start}:{allowed_end}."
             )
 
+    def _retry_api_call(self, func, *args, **kwargs):
+        """
+        Executes a Google Sheets API call with automatic 3-attempt retries
+        and session re-connection if network/socket error occurs.
+        """
+        import time
+        max_attempts = 3
+        for attempt in range(1, max_attempts + 1):
+            try:
+                self.sheet = self.sheets_client.sheet
+                return func(*args, **kwargs)
+            except Exception as e:
+                logger.warning(
+                    f"Google Sheets API call failed on attempt {attempt}/{max_attempts}: {e}"
+                )
+                if attempt == max_attempts:
+                    raise
+                try:
+                    logger.info("Re-connecting to Google Sheets API to refresh network socket...")
+                    self.sheets_client.connect()
+                    self.sheet = self.sheets_client.sheet
+                except Exception as conn_err:
+                    logger.error(f"Failed to re-connect Google Sheets API: {conn_err}")
+                time.sleep(2.0)
+
     def write_pricing_inputs(self, row_idx: int, qty: int, target_price: float):
         """
         Writes the quantity to Col X (QTY) and the target price to Col Y (Dis Unit Price)
         to trigger Google Sheets live formula recalculations.
         """
-        try:
+        def _do_write():
             logger.info(f"Writing pricing inputs to row {row_idx}: Qty={qty}, TargetPrice={target_price:.2f}")
             range_name = f"{PRICING_INPUT_START_COL}{row_idx}:{PRICING_INPUT_END_COL}{row_idx}"
             self._validate_range(
@@ -63,6 +88,9 @@ class SheetsWriter:
             )
             # One API call prevents formulas from observing a half-updated pair.
             self.sheet.update(range_name, [[qty, target_price]])
+
+        try:
+            self._retry_api_call(_do_write)
         except Exception as e:
             logger.error(f"Failed to write pricing inputs for row {row_idx}: {e}")
             raise
@@ -163,7 +191,7 @@ class SheetsWriter:
                 formatted_values.append(str(v))
                 
         range_name = f"{TIER_WRITE_START_COL}{row_idx}:{TIER_WRITE_END_COL}{row_idx}"
-        try:
+        def _do_write():
             self._validate_range(
                 range_name, TIER_WRITE_START_COL, TIER_WRITE_END_COL
             )
@@ -174,6 +202,9 @@ class SheetsWriter:
             )
             self.sheet.update(range_name, [formatted_values])
             logger.info(f"Successfully updated collected offers for row {row_idx}")
+
+        try:
+            self._retry_api_call(_do_write)
         except Exception as e:
             logger.error(f"Failed to write B2B tiers for row {row_idx}: {e}")
             raise
@@ -183,19 +214,16 @@ class SheetsWriter:
         Writes run date, time, decision status, and Updated/Not Updated to BC:BF.
         """
         range_name = f"{START_WRITE_COL}{row_idx}:{END_WRITE_COL}{row_idx}"
-        
-        # Enforce range safety checks
         self._validate_range(range_name)
-        
         row_values = output_data_to_row_updates(output_data)
-        
-        try:
+
+        def _do_write():
             logger.info(f"Writing log results to row {row_idx} (range: {range_name})...")
             self.sheet.update(range_name, [row_values])
             logger.info(f"Successfully updated row {row_idx} logs")
-        except APIError as e:
-            logger.error(f"Google Sheets API Error writing row {row_idx}: {e}")
-            raise
+
+        try:
+            self._retry_api_call(_do_write)
         except Exception as e:
             logger.error(f"Unexpected error writing row {row_idx}: {e}")
             raise

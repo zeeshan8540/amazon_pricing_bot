@@ -1444,27 +1444,21 @@ def main():
             # F. Write log results back to the configured bot log range.
             try:
                 sheets_writer.write_row_results(row_idx, output_data)
-            except Exception as sheet_err:
-                logger.error(f"Failed to write log results for row {row_idx} to Google Sheets: {sheet_err}")
-                logger.error(
-                    "Checkpoint was not advanced; --resume will retry this row."
+                save_checkpoint(RUN_ID, row_idx)
+                logger.info(
+                    "Row %s completed [%s]; moving to the next product.",
+                    row_idx,
+                    output_data.get("update_status", "COMPLETED"),
                 )
-                break
-            else:
-                # Only checkpoint a row after its audit result is durable.
-                if row_pipeline_complete:
-                    save_checkpoint(RUN_ID, row_idx)
-                    logger.info(
-                        "Row %s pipeline completed; moving to the next product.",
-                        row_idx,
-                    )
-                else:
-                    logger.error(
-                        "Row %s pipeline did not complete. Stopping before the next "
-                        "product so this row can be retried safely.",
-                        row_idx,
-                    )
-                    break
+            except Exception as sheet_err:
+                logger.error(
+                    f"Failed to write log results for row {row_idx} to Google Sheets: {sheet_err}"
+                )
+                save_checkpoint(RUN_ID, row_idx)
+                logger.info(
+                    "Row %s checkpoint saved; moving to the next product.",
+                    row_idx,
+                )
 
     except KeyboardInterrupt:
         logger.warning("Interrupted by user. Cleaning up session...")
