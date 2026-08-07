@@ -131,6 +131,10 @@ class SheetsWriter:
         Writes up to 5 collected offers (base first, then quantity tiers) and
         their sheet-calculated ROIs to the visible AI:BB blocks.
         """
+        if not tiers_data:
+            logger.info(f"Row {row_idx}: No new tier data collected; preserving existing AI:BB sheet logs.")
+            return
+
         # Ensure we have exactly 5 tiers to write
         temp_tiers = list(tiers_data)
         while len(temp_tiers) < 5:

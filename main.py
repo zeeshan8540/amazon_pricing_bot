@@ -1051,6 +1051,8 @@ def main():
                         # that candidate is a valid quantity discount.
                         if selected:
                             selected_runs.append(selected)
+                    elif selected:
+                        selected_runs.append(selected)
                 # Preserve existing healthy applied discount (Columns P-S) if >= 2.0% ROI and not superseded by competitor
                 try:
                     existing_qty = int(row.get("qty") or 0)
