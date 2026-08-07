@@ -119,18 +119,30 @@ class SheetsWriter:
             "Writing SPR metrics to row %s: Weight=%.4f LB, Cost=$%.2f",
             row_idx, weight_lbs, cost,
         )
-        # One batch request reduces per-minute write quota consumption and
-        # prevents a half-written weight/cost pair.
-        self.sheet.batch_update([
-            {
-                "range": weight_range,
-                "values": [[round(float(weight_lbs), 4)]],
-            },
-            {
-                "range": cost_range,
-                "values": [[round(float(cost), 2)]],
-            },
-        ])
+        def _do_write():
+            self.sheet.batch_update([
+                {
+                    "range": weight_range,
+                    "values": [[round(float(weight_lbs), 4)]],
+                },
+                {
+                    "range": cost_range,
+                    "values": [[round(float(cost), 2)]],
+                },
+            ])
+
+        self._retry_api_call(_do_write)
+
+    def write_source_cost(self, row_idx: int, cost: float):
+        """Write calculated pack cost (SPR unit cost * Col F multiplier) to Column R only."""
+        if cost <= 0:
+            raise ValueError("Source cost must be positive")
+        cost_range = f"{SOURCE_COST_COL}{row_idx}:{SOURCE_COST_COL}{row_idx}"
+        self._validate_range(cost_range, SOURCE_COST_COL, SOURCE_COST_COL)
+        logger.info("Writing calculated pack cost to row %s Column R: $%.2f", row_idx, cost)
+        def _do_write():
+            self.sheet.update(cost_range, [[round(float(cost), 2)]])
+        self._retry_api_call(_do_write)
 
     def write_base_price(self, row_idx: int, price: float):
         """Write the ROI-tested base price to column N only."""

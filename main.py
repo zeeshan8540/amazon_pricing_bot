@@ -317,7 +317,16 @@ def refresh_spr_financials(sheets_client, sheets_writer, row, stock, dry_run=Fal
         return {"price": current_price, "price_changed": False, "weight_lbs": weight_lbs, "cost": cost}
 
     # Write source weight (M) and cost (R) to sheet for logging/audit only.
-    sheets_writer.write_source_metrics(row["row_idx"], weight_lbs, cost)
+    try:
+        sheets_writer.write_source_metrics(row["row_idx"], weight_lbs, cost)
+    except Exception as exc:
+        logger.warning("Could not write combined source metrics for row %s: %s; trying cost only...", row["row_idx"], exc)
+        if cost > 0:
+            try:
+                sheets_writer.write_source_cost(row["row_idx"], cost)
+            except Exception as cost_exc:
+                logger.error("Failed to write source cost for row %s: %s", row["row_idx"], cost_exc)
+
     row["cost"] = cost
     row["source_cost"] = cost
     row["weight_lbs"] = weight_lbs
@@ -980,6 +989,18 @@ def main():
                     )
                     try:
                         unit_cost = float(row.get("cost") or row.get("source_cost") or row.get("prime_cost") or 0.0)
+                        if unit_cost <= 0:
+                            spr_unit_cost = float(row.get("unit_price") or row.get("source_unit_price") or 0.0)
+                            if spr_unit_cost > 0:
+                                mult = int(row.get("multiplier") or 1)
+                                unit_cost = round(spr_unit_cost * mult, 2)
+                                row["cost"] = unit_cost
+                                row["source_cost"] = unit_cost
+                                logger.info(f"Row {row_idx}: Calculated cost=${unit_cost:.2f} from SPR unit price ${spr_unit_cost:.2f} * Column F multiplier x{mult}")
+                                try:
+                                    sheets_writer.write_source_cost(row_idx, unit_cost)
+                                except Exception as c_err:
+                                    logger.warning(f"Could not write calculated cost to Column R: {c_err}")
                         weight = float(row.get("weight_lbs") or row.get("weight") or 0.0)
                         if qty > 1:
                             metrics = calculate_quantity_tier_roi(target_price, unit_cost, weight, qty)
