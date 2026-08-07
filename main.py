@@ -1033,7 +1033,6 @@ def main():
                         ):
                             break
                     if own_run:
-                        # Never write/reapply a Mega tier below the ROI target.
                         selected = choose_profitable_candidate(
                             evaluated_run, settings.TARGET_ROI
                         )
@@ -1041,18 +1040,17 @@ def main():
                         selected = choose_roi_candidate(
                             evaluated_run, settings.TARGET_ROI
                         )
+                    representative = selected or (evaluated_run[0] if evaluated_run else None)
                     if group_index == 0:
                         # Standard price is always decided from quantity 1,
                         # never from a later profitable bulk quantity.
                         base_result = evaluate_observation(
                             group["observations"][0], group["desc"]
                         )
-                        # If the same price only becomes profitable at qty > 1,
-                        # that candidate is a valid quantity discount.
-                        if selected:
-                            selected_runs.append(selected)
-                    elif selected:
-                        selected_runs.append(selected)
+                        if representative:
+                            selected_runs.append(representative)
+                    elif representative:
+                        selected_runs.append(representative)
                 # Preserve existing healthy applied discount (Columns P-S) if >= 2.0% ROI and not superseded by competitor
                 try:
                     existing_qty = int(row.get("qty") or 0)
