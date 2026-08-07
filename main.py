@@ -1467,7 +1467,7 @@ def main():
                 sheets_writer.write_row_results(row_idx, output_data)
                 save_checkpoint(RUN_ID, row_idx)
                 logger.info(
-                    "Row %s completed [%s]; moving to the next product.",
+                    "Row %s pipeline completed [%s]; moving to the next product.",
                     row_idx,
                     output_data.get("update_status", "COMPLETED"),
                 )
@@ -1477,7 +1477,7 @@ def main():
                 )
                 save_checkpoint(RUN_ID, row_idx)
                 logger.info(
-                    "Row %s checkpoint saved; moving to the next product.",
+                    "Row %s pipeline completed (checkpoint saved); moving to the next product.",
                     row_idx,
                 )
 
