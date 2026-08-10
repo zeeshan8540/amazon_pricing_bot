@@ -123,19 +123,46 @@ class SellerCentralExtensionUpdater:
         if not self.bridge:
             return self._failed("Seller Central extension bridge is not running", qty)
 
-        try:
-            raw = self.bridge.submit_update(
-                sku,
-                round(float(price), 2),
-                qty,
-                eligible_tiers,
-                preserve_existing_discounts=preserve_existing_discounts,
-                update_price=update_price,
-                remove_business_price=remove_business_price,
-            )
-        except Exception as exc:
-            logger.error("Seller Central extension update failed: %s", exc)
-            return self._failed(str(exc), qty)
+        max_attempts = 2
+        raw = None
+        for attempt in range(1, max_attempts + 1):
+            try:
+                raw = self.bridge.submit_update(
+                    sku,
+                    round(float(price), 2),
+                    qty,
+                    eligible_tiers,
+                    preserve_existing_discounts=preserve_existing_discounts,
+                    update_price=update_price,
+                    remove_business_price=remove_business_price,
+                )
+                status = str(raw.get("status") or "FAILED")
+                error_msg = str(raw.get("error_msg") or "")
+                if status == "FAILED" and ("seconds" in error_msg or "timed out" in error_msg.lower()):
+                    if attempt < max_attempts:
+                        logger.warning(
+                            "Seller Central update timed out on attempt %s for SKU %s: %s. "
+                            "Refreshing Seller Central page and retrying...",
+                            attempt, sku, error_msg,
+                        )
+                        import time
+                        time.sleep(3.0)
+                        continue
+                break
+            except Exception as exc:
+                logger.error("Seller Central extension update attempt %s failed: %s", attempt, exc)
+                if attempt < max_attempts:
+                    logger.warning(
+                        "Seller Central update error for SKU %s. Refreshing page and retrying (Attempt 2/2)...",
+                        sku,
+                    )
+                    import time
+                    time.sleep(3.0)
+                else:
+                    return self._failed(str(exc), qty)
+
+        if not raw:
+            return self._failed("Seller Central update produced no response", qty)
 
         status = str(raw.get("status") or "FAILED")
         result = {

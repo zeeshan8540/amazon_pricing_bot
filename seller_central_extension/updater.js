@@ -683,7 +683,7 @@ async function runSellerCentralBridgeJob(job) {
     return null;
   }
 
-  async function waitForPanel(timeoutMs = 240000) {
+  async function waitForPanel(timeoutMs = 60000) {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       const panel = sidePanel();
@@ -722,7 +722,7 @@ async function runSellerCentralBridgeJob(job) {
     return null;
   }
 
-  async function waitForBusinessEditor(timeoutMs = 240000) {
+  async function waitForBusinessEditor(timeoutMs = 60000) {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       const visiblePanel = businessPriceEditorPanel();
@@ -1105,11 +1105,11 @@ async function runSellerCentralBridgeJob(job) {
     if (!businessLink) return failed("Business Price link not found", priceBefore);
     const clickedBusinessControl = String(businessLink.outerHTML || "").slice(0, 800);
     businessLink.scrollIntoView({block: "center", inline: "center"});
-    let editor = await waitForBusinessEditor(240000);
+    let editor = await waitForBusinessEditor(60000);
     if (!editor) {
       await sleep(1000);
       businessLink.click();
-      editor = await waitForBusinessEditor(240000);
+      editor = await waitForBusinessEditor(60000);
     }
     if (!editor) {
       const panelInputs = deepQueryAll(document, "input").filter(visible).map((input) => ({
