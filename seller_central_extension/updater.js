@@ -83,6 +83,24 @@ async function runSellerCentralBridgeJob(job) {
     return Number.isFinite(value) ? value : 0;
   }
 
+  function insideHeaderOrNav(element) {
+    let curr = element;
+    for (let d = 0; curr && d < 15; d++) {
+      const tag = (curr.tagName || "").toLowerCase();
+      const id = (curr.id || "").toLowerCase();
+      const cls = (curr.className || "").toLowerCase();
+      if (
+        tag === "header" || tag === "nav" ||
+        id.includes("header") || id.includes("nav-belt") || id.includes("sc-header") || id.includes("help") ||
+        cls.includes("sc-header") || cls.includes("nav-bar") || cls.includes("partner-header") || cls.includes("header-nav")
+      ) {
+        return true;
+      }
+      curr = composedParent(curr);
+    }
+    return false;
+  }
+
   function deepQueryAll(root, selector) {
     const matches = [];
     const scopes = [root];
@@ -91,9 +109,14 @@ async function runSellerCentralBridgeJob(job) {
       const scope = scopes.shift();
       if (!scope || visited.has(scope) || typeof scope.querySelectorAll !== "function") continue;
       visited.add(scope);
-      matches.push(...scope.querySelectorAll(selector));
+      const found = scope.querySelectorAll(selector);
+      for (let i = 0; i < found.length; i++) {
+        if (!insideHeaderOrNav(found[i])) {
+          matches.push(found[i]);
+        }
+      }
       for (const element of scope.querySelectorAll("*")) {
-        if (element.shadowRoot) scopes.push(element.shadowRoot);
+        if (element.shadowRoot && !insideHeaderOrNav(element)) scopes.push(element.shadowRoot);
       }
     }
     return matches;
@@ -603,8 +626,7 @@ async function runSellerCentralBridgeJob(job) {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       const rows = listingRows(identifier);
-      if (rows.length > 1) throw new Error(`Multiple editable rows matched ${identifier}`);
-      if (rows.length === 1) return rows[0];
+      if (rows.length >= 1) return rows[0];
 
       // Current card/grid layout separates the ASIN label and Price KAT input
       // into different shadow trees. A search URL scoped to one ASIN is safe

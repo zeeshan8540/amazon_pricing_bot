@@ -762,26 +762,38 @@ def main():
                 "decision_reason": "",
             }
 
-            restriction = product_restriction_status(row)
-            if restriction:
-                log_restricted_product(row, restriction)
-                output_data["decision"] = "SKIP"
-                output_data["decision_reason"] = restriction
-                output_data["update_status"] = "NO_CHANGE"
-                output_data["error_message"] = ""
+            try:
+                restriction = product_restriction_status(row)
+                if restriction:
+                    log_restricted_product(row, restriction)
+                    output_data["decision"] = "SKIP"
+                    output_data["decision_reason"] = restriction
+                    output_data["update_status"] = "NO_CHANGE"
+                    output_data["error_message"] = ""
+                    try:
+                        sheets_writer.write_row_results(row_idx, output_data)
+                    except Exception as sheet_err:
+                        logger.error(
+                            "Failed to write restricted-row status for row %s: %s",
+                            row_idx,
+                            sheet_err,
+                        )
+                        continue
+                    save_checkpoint(RUN_ID, row_idx)
+                    continue
+                
+                logger.info(f"--- Processing row {row_idx} | ASIN: {asin} | Current SC Price: ${current_sc_price:.2f} | Multiplier: x{multiplier} ---")
+            except Exception as row_init_exc:
+                logger.error("Unexpected error initializing row %s: %s", row_idx, row_init_exc)
+                output_data["update_status"] = "FAILED"
+                output_data["error_message"] = str(row_init_exc)
                 try:
                     sheets_writer.write_row_results(row_idx, output_data)
-                except Exception as sheet_err:
-                    logger.error(
-                        "Failed to write restricted-row status for row %s: %s",
-                        row_idx,
-                        sheet_err,
-                    )
-                    break
+                except Exception:
+                    pass
                 save_checkpoint(RUN_ID, row_idx)
+                logger.info("Row %s pipeline completed [FAILED]; moving to the next product.", row_idx)
                 continue
-            
-            logger.info(f"--- Processing row {row_idx} | ASIN: {asin} | Current SC Price: ${current_sc_price:.2f} | Multiplier: x{multiplier} ---")
 
             seller_inventory_qty = None
             low_stock_plan = None
