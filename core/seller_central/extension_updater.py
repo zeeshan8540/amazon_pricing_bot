@@ -138,10 +138,17 @@ class SellerCentralExtensionUpdater:
                 )
                 status = str(raw.get("status") or "FAILED")
                 error_msg = str(raw.get("error_msg") or "")
-                if status == "FAILED" and ("seconds" in error_msg or "timed out" in error_msg.lower()):
+                is_transient_error = any(
+                    err_term in error_msg.lower() for err_term in [
+                        "seconds", "timed out", "error page", "did not finish",
+                        "did not open", "did not appear", "did not confirm",
+                        "did not finish loading", "frame with id", "navigation failed"
+                    ]
+                )
+                if status == "FAILED" and is_transient_error:
                     if attempt < max_attempts:
                         logger.warning(
-                            "Seller Central update timed out on attempt %s for SKU %s: %s. "
+                            "Seller Central update failed on attempt %s for SKU %s: %s. "
                             "Refreshing Seller Central page and retrying...",
                             attempt, sku, error_msg,
                         )

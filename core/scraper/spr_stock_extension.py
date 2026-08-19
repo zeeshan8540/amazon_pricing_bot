@@ -25,18 +25,22 @@ class SprStockExtensionScraper:
                 "error_msg": str(result.get("error_msg") or "SPR extension returned no stock result"),
             }
         try:
-            total_stock = int(result.get("total_stock"))
-            unit_price = float(result.get("unit_price"))
-            weight_lbs = float(result.get("weight_lbs"))
+            raw_stock = result.get("total_stock")
+            raw_price = result.get("unit_price")
+            raw_weight = result.get("weight_lbs")
+            
+            total_stock = int(raw_stock) if raw_stock is not None else None
+            unit_price = float(raw_price) if (raw_price is not None and str(raw_price).strip() != "") else 0.0
+            weight_lbs = float(raw_weight) if (raw_weight is not None and str(raw_weight).strip() != "") else 0.0
         except (TypeError, ValueError):
             return {
                 "status": "FAILED", "total_stock": None,
                 "error_msg": "SPR returned invalid stock, Unit Price, or Weight",
             }
-        if total_stock < 0 or unit_price <= 0 or weight_lbs < 0:
+        if total_stock is None or total_stock < 0:
             return {
                 "status": "FAILED", "total_stock": None,
-                "error_msg": "SPR returned unsafe stock, Unit Price, or Weight",
+                "error_msg": "SPR returned unsafe stock level",
             }
         return {
             "status": "SUCCESS",
