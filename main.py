@@ -286,18 +286,16 @@ def run_seller_only(worklist, sheets_client, sheets_writer, dry_run=False):
         bridge.stop()
 
 
-def sync_sheet_stock_status(sheets_writer, row, seller_quantity):
-    """Mirror a verified FBM quantity into the sheet's column-I status."""
-    current = " ".join(
-        str(row.get("stock_status", "")).replace("_", " ").replace("-", " ").casefold().split()
-    )
+def sync_sheet_stock_status(sheets_writer, row, seller_quantity, is_buybox_qty1=False):
+    """Mirror a verified FBM quantity and BuyBox status into the sheet's column-I status."""
     if seller_quantity == 0:
-        if current != "out of stock":
-            sheets_writer.write_stock_status(row["row_idx"], "out of stock")
-            row["stock_status"] = "out of stock"
-    elif current in {"out of stock", "low stock"}:
-        sheets_writer.write_stock_status(row["row_idx"], "")
-        row["stock_status"] = ""
+        target_status = "out of stock"
+    elif is_buybox_qty1:
+        target_status = "BuyBox"
+    else:
+        target_status = ""
+    row["stock_status"] = target_status
+    return target_status
 
 
 def refresh_spr_financials(sheets_client, sheets_writer, row, stock, dry_run=False):
@@ -913,12 +911,16 @@ def main():
                     )
 
                 try:
-                    sheets_writer.write_row_results(row_idx, output_data)
+                    sheets_writer.write_row_all_data(
+                        row_idx=row_idx,
+                        output_data=output_data,
+                        stock_status=row.get("stock_status"),
+                    )
                 except Exception as sheet_err:
                     logger.error(
                         "Failed to write low-stock result for row %s: %s", row_idx, sheet_err
                     )
-                    break
+                    continue
                 if row_pipeline_complete:
                     save_checkpoint(RUN_ID, row_idx)
                     logger.info(
@@ -927,10 +929,10 @@ def main():
                     )
                     continue
                 logger.error(
-                    "Row %s low-stock Seller Central update failed; stopping for a safe retry.",
+                    "Row %s low-stock Seller Central update failed; moving to the next product.",
                     row_idx,
                 )
-                break
+                continue
 
             if source_error:
                 scrape_res = {
@@ -968,6 +970,17 @@ def main():
                         "price": tier["price"],
                         "seller": tier.get("seller", "Amazon"),
                     } for tier in b2b_tiers)
+
+                is_buybox_qty1 = False
+                if observations:
+                    first_obs = observations[0]
+                    first_seller = str(first_obs.get("seller") or scrape_res.get("seller") or "")
+                    if first_obs.get("qty", 1) == 1 and is_own_seller(first_seller):
+                        is_buybox_qty1 = True
+                        logger.info(f"Row {row_idx}: Mega Mercato is BuyBox seller on 1 quantity ({first_seller}).")
+                
+                sync_sheet_stock_status(sheets_writer, row, seller_inventory_qty if seller_inventory_qty is not None else 1, is_buybox_qty1=is_buybox_qty1)
+
                 quantity_groups = group_quantity_observations(
                     observations,
                     scan_complete=bool(scrape_res.get("scan_complete")),
@@ -1474,12 +1487,20 @@ def main():
                 )
                 output_data["update_status"] = "DRY_RUN_SKIPPED"
 
-            # F. Write log results back to the configured bot log range.
+            # F. Write ALL row data in 1 SINGLE API Call!
+            row["output_data"] = output_data
             try:
-                sheets_writer.write_row_results(row_idx, output_data)
+                sheets_writer.write_row_all_data(
+                    row_idx=row_idx,
+                    output_data=output_data,
+                    stock_status=row.get("stock_status"),
+                    weight_lbs=row.get("weight_lbs"),
+                    cost=row.get("cost") or row.get("source_cost"),
+                    tiers_data=sheet_tiers if 'sheet_tiers' in locals() else None,
+                )
                 save_checkpoint(RUN_ID, row_idx)
                 logger.info(
-                    "Row %s pipeline completed [%s]; moving to the next product.",
+                    "Row %s pipeline completed [%s] in 1 API call; moving to the next product.",
                     row_idx,
                     output_data.get("update_status", "COMPLETED"),
                 )
@@ -1492,6 +1513,106 @@ def main():
                     "Row %s pipeline completed (checkpoint saved); moving to the next product.",
                     row_idx,
                 )
+
+        # Pass 1 completes. Automatically check for any Not Updated / Failed products and retry them (Pass 2 Retry)
+        failed_rows = [
+            r for r in worklist
+            if r.get("output_data", {}).get("update_status") in ("FAILED", "Not Updated", "ERROR")
+            and r.get("output_data", {}).get("decision") not in ("NOT_LISTED", "SKIP")
+            and "No product found" not in str(r.get("output_data", {}).get("decision_reason", ""))
+        ]
+
+        if failed_rows:
+            logger.info(
+                f"=== Pass 1 finished. Found {len(failed_rows)} product(s) that were Not Updated. "
+                f"Starting Automatic Pass 2 Retry on these products... ==="
+            )
+            for idx, row in enumerate(failed_rows):
+                row_idx = row["row_idx"]
+                asin = row["asin"]
+                multiplier = row["multiplier"]
+                current_sc_price = row["current_price"]
+
+                run_started_at = datetime.now()
+                output_data = {
+                    "bot_run_date": run_started_at.strftime("%Y-%m-%d"),
+                    "bot_run_time": run_started_at.strftime("%H:%M:%S"),
+                    "decision_reason": "[Pass 2 Retry] ",
+                }
+                logger.info(f"--- [Pass 2 Retry] Row {row_idx} | ASIN: {asin} | Current SC Price: ${current_sc_price:.2f} ---")
+
+                try:
+                    seller_inventory_qty = None
+                    source_error = ""
+                    if source_scraper:
+                        item_number = row.get("item_number", "")
+                        stock_result = source_scraper.check_stock(item_number)
+                        if stock_result["status"] == "SUCCESS":
+                            stock_plan = calculate_seller_quantity(stock_result["total_stock"], multiplier)
+                            seller_inventory_qty = stock_plan["seller_quantity"]
+                            if stock_plan["source_units"] >= 50:
+                                financials = refresh_spr_financials(sheets_client, sheets_writer, row, stock_result, dry_run=dry_run)
+                                current_sc_price = financials["price"]
+
+                    max_business_qty = business_quantity_limit(row.get("weight_lbs", 0))
+                    link = row.get("link", "")
+                    scrape_res = scraper.scrape_asin_details(asin, link, max_quantity=max_business_qty)
+
+                    if scrape_res["status"] == "SUCCESS":
+                        scraped_price = scrape_res["price"]
+                        b2b_tiers = scrape_res["b2b_tiers"]
+                        observations = list(scrape_res.get("observations") or [])
+                        if not observations:
+                            observations = [{"qty": 1, "price": scraped_price, "seller": scrape_res.get("seller", "Amazon")}]
+                            observations.extend({"qty": tier["qty"], "price": tier["price"], "seller": tier.get("seller", "Amazon")} for tier in b2b_tiers)
+
+                        is_buybox_qty1 = False
+                        if observations:
+                            first_obs = observations[0]
+                            first_seller = str(first_obs.get("seller") or scrape_res.get("seller") or "")
+                            if first_obs.get("qty", 1) == 1 and is_own_seller(first_seller):
+                                is_buybox_qty1 = True
+
+                        sync_sheet_stock_status(sheets_writer, row, seller_inventory_qty if seller_inventory_qty is not None else 1, is_buybox_qty1=is_buybox_qty1)
+
+                        eligible_tiers = [{"qty": t["qty"], "price": t["price"]} for t in b2b_tiers if t.get("price")]
+                        if updater:
+                            up_res = updater.update_listing(
+                                asin,
+                                current_sc_price,
+                                qty=seller_inventory_qty,
+                                eligible_tiers=eligible_tiers,
+                                preserve_existing_discounts=True,
+                                update_price=True,
+                            )
+                            if up_res.get("status") == "SUCCESS":
+                                output_data["update_status"] = "UPDATED"
+                                output_data["decision_reason"] += "Pass 2 retry succeeded."
+                                output_data["seller_central_price_after"] = up_res.get("price_after", current_sc_price)
+                            else:
+                                output_data["update_status"] = "FAILED"
+                                output_data["decision_reason"] += f"Pass 2 retry failed: {up_res.get('error_msg')}"
+                    else:
+                        output_data["update_status"] = "FAILED"
+                        output_data["decision_reason"] += f"Pass 2 retry scrape failed: {scrape_res.get('error_msg')}"
+
+                except Exception as retry_exc:
+                    logger.error(f"[Pass 2 Retry] Row {row_idx} failed: {retry_exc}")
+                    output_data["update_status"] = "FAILED"
+                    output_data["decision_reason"] += f"Pass 2 retry error: {retry_exc}"
+
+                row["output_data"] = output_data
+                try:
+                    sheets_writer.write_row_all_data(
+                        row_idx=row_idx,
+                        output_data=output_data,
+                        stock_status=row.get("stock_status"),
+                        weight_lbs=row.get("weight_lbs"),
+                        cost=row.get("cost") or row.get("source_cost"),
+                    )
+                    save_checkpoint(RUN_ID, row_idx)
+                except Exception:
+                    pass
 
     except KeyboardInterrupt:
         logger.warning("Interrupted by user. Cleaning up session...")

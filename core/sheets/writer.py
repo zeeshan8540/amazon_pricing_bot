@@ -98,9 +98,9 @@ class SheetsWriter:
     def write_stock_status(self, row_idx: int, status: str):
         """Write only the authorized stock-status cell in column I."""
         value = str(status or "").strip()
-        if value.casefold() not in ("", "out of stock", "not listed"):
+        if value.casefold() not in ("", "out of stock", "not listed", "buybox"):
             raise ValueError(
-                "Stock status may only be blank, 'out of stock', or 'not listed'"
+                "Stock status may only be blank, 'out of stock', 'not listed', or 'BuyBox'"
             )
         range_name = f"{STOCK_STATUS_COL}{row_idx}:{STOCK_STATUS_COL}{row_idx}"
         self._validate_range(range_name, STOCK_STATUS_COL, STOCK_STATUS_COL)
@@ -271,4 +271,77 @@ class SheetsWriter:
             raise
         except Exception as e:
             logger.error(f"Unexpected error during batch update: {e}")
+            raise
+
+    def write_row_all_data(
+        self,
+        row_idx: int,
+        output_data: Dict[str, Any],
+        stock_status: str = None,
+        weight_lbs: float = None,
+        cost: float = None,
+        tiers_data: List[Dict[str, Any]] = None,
+    ):
+        """
+        Batches all updates for a single row (Column I, M, R, Range AI:BB, and Range BC:BF)
+        into EXACTLY ONE Google Sheets API call to prevent rate-limit quota issues.
+        """
+        payload = []
+
+        # 1. Column I (Stock / BuyBox Status)
+        if stock_status is not None:
+            val = str(stock_status or "").strip()
+            if val.casefold() in ("", "out of stock", "not listed", "buybox"):
+                range_i = f"{STOCK_STATUS_COL}{row_idx}:{STOCK_STATUS_COL}{row_idx}"
+                self._validate_range(range_i, STOCK_STATUS_COL, STOCK_STATUS_COL)
+                payload.append({"range": range_i, "values": [[val]]})
+
+        # 2. Column M (Weight)
+        if weight_lbs is not None and float(weight_lbs) >= 0:
+            range_m = f"{SOURCE_WEIGHT_COL}{row_idx}:{SOURCE_WEIGHT_COL}{row_idx}"
+            self._validate_range(range_m, SOURCE_WEIGHT_COL, SOURCE_WEIGHT_COL)
+            payload.append({"range": range_m, "values": [[round(float(weight_lbs), 4)]]})
+
+        # 3. Column R (Cost)
+        if cost is not None and float(cost) > 0:
+            range_r = f"{SOURCE_COST_COL}{row_idx}:{SOURCE_COST_COL}{row_idx}"
+            self._validate_range(range_r, SOURCE_COST_COL, SOURCE_COST_COL)
+            payload.append({"range": range_r, "values": [[round(float(cost), 2)]]})
+
+        # 4. Range AI:BB (B2B Tiers)
+        if tiers_data is not None and len(tiers_data) > 0:
+            temp_tiers = list(tiers_data)
+            while len(temp_tiers) < 5:
+                temp_tiers.append({"qty": "", "price": "", "roi_pct": "", "desc": ""})
+            row_values = []
+            for t in temp_tiers[:5]:
+                row_values.extend([
+                    t.get("desc", ""),
+                    t.get("qty", ""),
+                    t.get("price", ""),
+                    f"{t['roi_pct']:.2f}%" if isinstance(t.get('roi_pct'), (int, float)) else "",
+                ])
+            formatted_values = [
+                round(v, 2) if isinstance(v, float) else (v if isinstance(v, int) else str(v))
+                for v in row_values
+            ]
+            range_aibb = f"{TIER_WRITE_START_COL}{row_idx}:{TIER_WRITE_END_COL}{row_idx}"
+            self._validate_range(range_aibb, TIER_WRITE_START_COL, TIER_WRITE_END_COL)
+            payload.append({"range": range_aibb, "values": [formatted_values]})
+
+        # 5. Range BC:BF (Run Date, Time, Reason, Update Status)
+        range_bcbf = f"{START_WRITE_COL}{row_idx}:{END_WRITE_COL}{row_idx}"
+        self._validate_range(range_bcbf, START_WRITE_COL, END_WRITE_COL)
+        log_values = output_data_to_row_updates(output_data)
+        payload.append({"range": range_bcbf, "values": [log_values]})
+
+        def _do_write():
+            logger.info("Writing all row %s data in 1 API call (ranges: %s)...", row_idx, [p['range'] for p in payload])
+            self.sheet.batch_update(payload)
+            logger.info("Successfully updated row %s data in 1 API call.", row_idx)
+
+        try:
+            self._retry_api_call(_do_write)
+        except Exception as e:
+            logger.error("Failed single-call write for row %s: %s", row_idx, e)
             raise
