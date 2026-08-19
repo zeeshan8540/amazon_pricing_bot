@@ -159,7 +159,17 @@ class SellerCentralUpdater:
             and roi >= settings.TARGET_ROI
         )
 
-    def update_listing(self, sku: str, price: float, qty: int = None, driver: webdriver.Chrome = None, tiers_to_apply: List[Dict[str, Any]] = None) -> dict:
+    def update_listing(
+        self,
+        sku: str,
+        price: float,
+        qty: int = None,
+        driver: webdriver.Chrome = None,
+        tiers_to_apply: List[Dict[str, Any]] = None,
+        eligible_tiers: List[Dict[str, Any]] = None,
+        preserve_existing_discounts: bool = False,
+        update_price: bool = True,
+    ) -> dict:
         """
         Pushes price/quantity updates and B2B discounts to Seller Central.
         Respects the dry-run flag.
@@ -173,8 +183,9 @@ class SellerCentralUpdater:
         }
 
         # Ensure tiers_to_apply is a list
-        if not tiers_to_apply:
-            tiers_to_apply = []
+        tiers_to_apply = tiers_to_apply or eligible_tiers or []
+        if preserve_existing_discounts and not any(isinstance(t, dict) and t.get("preserve_existing_discounts") for t in tiers_to_apply):
+            tiers_to_apply = list(tiers_to_apply) + [{"preserve_existing_discounts": True}]
 
         if self.dry_run:
             logger.info(f"[DRY RUN] Would update Seller Central SKU '{sku}' Standard Price -> ${price:.2f}")

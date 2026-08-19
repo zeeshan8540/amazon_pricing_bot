@@ -34,6 +34,8 @@ class SellerCentralExtensionUpdater:
         driver=None,
         tiers_to_apply=None,
         update_price=True,
+        eligible_tiers=None,
+        preserve_existing_discounts=False,
     ):
         del driver
         sku = str(sku).strip().upper()
@@ -41,6 +43,10 @@ class SellerCentralExtensionUpdater:
             return self._failed("Invalid Seller Central ASIN/SKU format", qty)
         if not isinstance(price, (int, float)) or not math.isfinite(price) or price <= 0:
             return self._failed("Invalid Seller Central price", qty)
+
+        tiers_to_apply = tiers_to_apply or eligible_tiers or []
+        if preserve_existing_discounts and not any(isinstance(t, dict) and t.get("preserve_existing_discounts") for t in tiers_to_apply):
+            tiers_to_apply = list(tiers_to_apply) + [{"preserve_existing_discounts": True}]
 
         preserve_existing_discounts = any(
             bool(tier.get("preserve_existing_discounts"))
