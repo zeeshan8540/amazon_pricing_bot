@@ -89,10 +89,16 @@ async function runSellerCentralBridgeJob(job) {
       const tag = (curr.tagName || "").toLowerCase();
       const id = (curr.id || "").toLowerCase();
       const cls = (curr.className || "").toLowerCase();
+
+      // Side panel / modal headers must NEVER be blocked
+      const isPanelContainer = tag.startsWith("kat-panel") || tag.startsWith("kat-side") || tag.startsWith("kat-modal") ||
+        cls.includes("actionmodal") || cls.includes("sidesheet") || cls.includes("b2binsights") || cls.includes("actionpanel");
+      if (isPanelContainer) return false;
+
       if (
         tag === "header" || tag === "nav" ||
-        id.includes("header") || id.includes("nav-belt") || id.includes("sc-header") || id.includes("help") ||
-        cls.includes("sc-header") || cls.includes("nav-bar") || cls.includes("partner-header") || cls.includes("header-nav")
+        id === "sc-header" || id === "nav-belt" || id === "partner-header" ||
+        cls.includes("sc-header") || cls.includes("partner-header") || cls.includes("sc-nav-bar")
       ) {
         return true;
       }
@@ -1126,12 +1132,26 @@ async function runSellerCentralBridgeJob(job) {
     }
     if (!businessLink) return failed("Business Price link not found", priceBefore);
     const clickedBusinessControl = String(businessLink.outerHTML || "").slice(0, 800);
-    businessLink.scrollIntoView({block: "center", inline: "center"});
-    let editor = await waitForBusinessEditor(60000);
+    
+    // Immediately click businessLink using clickControl (handles KAT custom elements & shadow DOM)
+    clickControl(businessLink);
+    let editor = await waitForBusinessEditor(10000);
     if (!editor) {
+      // Retry click with delay
       await sleep(1000);
-      businessLink.click();
-      editor = await waitForBusinessEditor(60000);
+      clickControl(businessLink);
+      editor = await waitForBusinessEditor(15000);
+    }
+    if (!editor) {
+      // Fallback click with direct inner element click
+      await sleep(1000);
+      try {
+        businessLink.scrollIntoView({block: "center", inline: "center"});
+        businessLink.click();
+        const inner = deepQueryAll(businessLink, "a, button, kat-link, kat-button").find(visible);
+        inner?.click();
+      } catch (e) {}
+      editor = await waitForBusinessEditor(15000);
     }
     if (!editor) {
       const panelInputs = deepQueryAll(document, "input").filter(visible).map((input) => ({
