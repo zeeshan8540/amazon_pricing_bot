@@ -98,10 +98,6 @@ class SheetsWriter:
     def write_stock_status(self, row_idx: int, status: str):
         """Write only the authorized stock-status cell in column I."""
         value = str(status or "").strip()
-        if value.casefold() not in ("", "out of stock", "not listed", "buybox"):
-            raise ValueError(
-                "Stock status may only be blank, 'out of stock', 'not listed', or 'BuyBox'"
-            )
         range_name = f"{STOCK_STATUS_COL}{row_idx}:{STOCK_STATUS_COL}{row_idx}"
         self._validate_range(range_name, STOCK_STATUS_COL, STOCK_STATUS_COL)
         logger.info("Writing stock status to row %s: %r", row_idx, value)
@@ -288,13 +284,12 @@ class SheetsWriter:
         """
         payload = []
 
-        # 1. Column I (Stock / BuyBox Status)
+        # 1. Column I (Stock / BuyBox / Discounts / Preserved Status)
         if stock_status is not None:
             val = str(stock_status or "").strip()
-            if val.casefold() in ("", "out of stock", "not listed", "buybox"):
-                range_i = f"{STOCK_STATUS_COL}{row_idx}:{STOCK_STATUS_COL}{row_idx}"
-                self._validate_range(range_i, STOCK_STATUS_COL, STOCK_STATUS_COL)
-                payload.append({"range": range_i, "values": [[val]]})
+            range_i = f"{STOCK_STATUS_COL}{row_idx}:{STOCK_STATUS_COL}{row_idx}"
+            self._validate_range(range_i, STOCK_STATUS_COL, STOCK_STATUS_COL)
+            payload.append({"range": range_i, "values": [[val]]})
 
         # 2. Column M (Weight)
         if weight_lbs is not None and float(weight_lbs) >= 0:

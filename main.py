@@ -286,14 +286,37 @@ def run_seller_only(worklist, sheets_client, sheets_writer, dry_run=False):
         bridge.stop()
 
 
-def sync_sheet_stock_status(sheets_writer, row, seller_quantity, is_buybox_qty1=False):
-    """Mirror a verified FBM quantity and BuyBox status into the sheet's column-I status."""
+def sync_sheet_stock_status(
+    sheets_writer,
+    row,
+    seller_quantity,
+    is_buybox_qty1=False,
+    has_mega_discounts=False,
+):
+    """
+    Updates Column I (stock_status) strictly adhering to status rules:
+    1. If seller_quantity == 0 -> "out of stock"
+    2. If is_buybox_qty1 (BuyBox on 1 quantity) -> "BuyBox"
+    3. If has_mega_discounts (quantity discounts on Mega Mercato) -> "Discounts"
+    4. If seller_quantity > 0 and current status is "out of stock":
+       remove "out of stock" -> set to ""
+    5. Otherwise -> Preserve existing status (do NOT overwrite or remove existing status!)
+    """
+    current = str(row.get("stock_status", "")).strip()
+
     if seller_quantity == 0:
         target_status = "out of stock"
     elif is_buybox_qty1:
         target_status = "BuyBox"
-    else:
+    elif has_mega_discounts:
+        target_status = "Discounts"
+    elif current.casefold() == "out of stock":
+        # Out of stock resolved because inventory is now present
         target_status = ""
+    else:
+        # Preserve whatever status was already written in Column I
+        target_status = current
+
     row["stock_status"] = target_status
     return target_status
 
@@ -972,14 +995,27 @@ def main():
                     } for tier in b2b_tiers)
 
                 is_buybox_qty1 = False
+                has_mega_discounts = False
                 if observations:
                     first_obs = observations[0]
                     first_seller = str(first_obs.get("seller") or scrape_res.get("seller") or "")
                     if first_obs.get("qty", 1) == 1 and is_own_seller(first_seller):
                         is_buybox_qty1 = True
                         logger.info(f"Row {row_idx}: Mega Mercato is BuyBox seller on 1 quantity ({first_seller}).")
-                
-                sync_sheet_stock_status(sheets_writer, row, seller_inventory_qty if seller_inventory_qty is not None else 1, is_buybox_qty1=is_buybox_qty1)
+
+                    for obs in observations:
+                        if obs.get("qty", 1) > 1 and is_own_seller(obs.get("seller", "")):
+                            has_mega_discounts = True
+                            logger.info(f"Row {row_idx}: Quantity discounts are on Mega Mercato for Qty {obs.get('qty')}.")
+                            break
+
+                sync_sheet_stock_status(
+                    sheets_writer,
+                    row,
+                    seller_inventory_qty if seller_inventory_qty is not None else 1,
+                    is_buybox_qty1=is_buybox_qty1,
+                    has_mega_discounts=has_mega_discounts,
+                )
 
                 quantity_groups = group_quantity_observations(
                     observations,
@@ -1567,13 +1603,24 @@ def main():
                             observations.extend({"qty": tier["qty"], "price": tier["price"], "seller": tier.get("seller", "Amazon")} for tier in b2b_tiers)
 
                         is_buybox_qty1 = False
+                        has_mega_discounts = False
                         if observations:
                             first_obs = observations[0]
                             first_seller = str(first_obs.get("seller") or scrape_res.get("seller") or "")
                             if first_obs.get("qty", 1) == 1 and is_own_seller(first_seller):
                                 is_buybox_qty1 = True
+                            for obs in observations:
+                                if obs.get("qty", 1) > 1 and is_own_seller(obs.get("seller", "")):
+                                    has_mega_discounts = True
+                                    break
 
-                        sync_sheet_stock_status(sheets_writer, row, seller_inventory_qty if seller_inventory_qty is not None else 1, is_buybox_qty1=is_buybox_qty1)
+                        sync_sheet_stock_status(
+                            sheets_writer,
+                            row,
+                            seller_inventory_qty if seller_inventory_qty is not None else 1,
+                            is_buybox_qty1=is_buybox_qty1,
+                            has_mega_discounts=has_mega_discounts,
+                        )
 
                         eligible_tiers = [{"qty": t["qty"], "price": t["price"]} for t in b2b_tiers if t.get("price")]
                         if updater:
