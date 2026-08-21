@@ -302,7 +302,8 @@ def sync_sheet_stock_status(
        remove "out of stock" -> set to ""
     5. Otherwise -> Preserve existing status (do NOT overwrite or remove existing status!)
     """
-    current = str(row.get("stock_status", "")).strip()
+    original = str(row.get("original_stock_status", row.get("stock_status", ""))).strip()
+    current = str(row.get("stock_status", original)).strip()
 
     if seller_quantity == 0:
         target_status = "out of stock"
@@ -310,12 +311,12 @@ def sync_sheet_stock_status(
         target_status = "BuyBox"
     elif has_mega_discounts:
         target_status = "Discounts"
-    elif current.casefold() == "out of stock":
+    elif original.casefold() == "out of stock" or current.casefold() == "out of stock":
         # Out of stock resolved because inventory is now present
         target_status = ""
     else:
         # Preserve whatever status was already written in Column I
-        target_status = current
+        target_status = original if original else current
 
     row["stock_status"] = target_status
     return target_status
@@ -938,6 +939,7 @@ def main():
                         row_idx=row_idx,
                         output_data=output_data,
                         stock_status=row.get("stock_status"),
+                        original_stock_status=row.get("original_stock_status"),
                     )
                 except Exception as sheet_err:
                     logger.error(
@@ -1530,6 +1532,7 @@ def main():
                     row_idx=row_idx,
                     output_data=output_data,
                     stock_status=row.get("stock_status"),
+                    original_stock_status=row.get("original_stock_status"),
                     weight_lbs=row.get("weight_lbs"),
                     cost=row.get("cost") or row.get("source_cost"),
                     tiers_data=sheet_tiers if 'sheet_tiers' in locals() else None,
@@ -1654,6 +1657,7 @@ def main():
                         row_idx=row_idx,
                         output_data=output_data,
                         stock_status=row.get("stock_status"),
+                        original_stock_status=row.get("original_stock_status"),
                         weight_lbs=row.get("weight_lbs"),
                         cost=row.get("cost") or row.get("source_cost"),
                     )

@@ -274,6 +274,7 @@ class SheetsWriter:
         row_idx: int,
         output_data: Dict[str, Any],
         stock_status: str = None,
+        original_stock_status: str = None,
         weight_lbs: float = None,
         cost: float = None,
         tiers_data: List[Dict[str, Any]] = None,
@@ -281,15 +282,23 @@ class SheetsWriter:
         """
         Batches all updates for a single row (Column I, M, R, Range AI:BB, and Range BC:BF)
         into EXACTLY ONE Google Sheets API call to prevent rate-limit quota issues.
+        Column I is ONLY written if stock_status explicitly changed from original_stock_status!
         """
         payload = []
 
         # 1. Column I (Stock / BuyBox / Discounts / Preserved Status)
         if stock_status is not None:
-            val = str(stock_status or "").strip()
-            range_i = f"{STOCK_STATUS_COL}{row_idx}:{STOCK_STATUS_COL}{row_idx}"
-            self._validate_range(range_i, STOCK_STATUS_COL, STOCK_STATUS_COL)
-            payload.append({"range": range_i, "values": [[val]]})
+            new_val = str(stock_status or "").strip()
+            orig_val = str(original_stock_status or "").strip() if original_stock_status is not None else None
+
+            # Only append Column I to payload if it explicitly changed from the original status!
+            if orig_val is None or new_val != orig_val:
+                range_i = f"{STOCK_STATUS_COL}{row_idx}:{STOCK_STATUS_COL}{row_idx}"
+                self._validate_range(range_i, STOCK_STATUS_COL, STOCK_STATUS_COL)
+                payload.append({"range": range_i, "values": [[new_val]]})
+                logger.info(f"Row {row_idx}: Updating Column I status {orig_val!r} -> {new_val!r}")
+            else:
+                logger.info(f"Row {row_idx}: Column I status {orig_val!r} is unchanged; preserving existing cell in Google Sheets.")
 
         # 2. Column M (Weight)
         if weight_lbs is not None and float(weight_lbs) >= 0:

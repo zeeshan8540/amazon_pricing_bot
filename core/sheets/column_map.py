@@ -103,6 +103,7 @@ def row_to_input_data(row_idx: int, row_values: List[Any]) -> Dict[str, Any]:
         "item_number": get_val(COL_ITEM_NUMBER),
         "restriction_status": get_val(COL_RESTRICTION),
         "stock_status": get_val(COL_STOCK_STATUS),
+        "original_stock_status": get_val(COL_STOCK_STATUS),
         "title": get_val(COL_TITLE),
         "weight_lbs": parse_currency_to_float(get_val(COL_WEIGHT)),
         "multiplier": multiplier,
