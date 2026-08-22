@@ -1239,6 +1239,15 @@ def main():
                 output_data["computed_margin_pct"] = push_metrics["computed_margin_pct"] / 100.0
                 output_data["computed_roi_pct"] = push_metrics["computed_roi_pct"] / 100.0
 
+                # If we already hold BuyBox on Qty 1 OR our Qty 1 pricing decision successfully
+                # undercuts the competitor with healthy ROI (>= TARGET_ROI), we hold/win BuyBox on Qty 1.
+                # BuyBox on 1 quantity takes highest priority over quantity discounts in Column I.
+                if is_buybox_qty1 or (
+                    decision == "UPDATE"
+                    and (push_metrics["computed_roi_pct"]) >= settings.TARGET_ROI
+                ):
+                    is_buybox_qty1 = True
+
                 # Amazon requires every fixed quantity-discount price to be
                 # strictly lower than the Business Price. Filter against the
                 # exact price that will be sent for this listing.
@@ -1279,8 +1288,8 @@ def main():
                 has_mega_discounts = any(
                     is_own_seller(tier.get("desc", "")) for tier in b2b_results
                 )
-                # Use is_buybox_qty1 (scraper-detected) for status, NOT own_seller_win
-                # (own_seller_win is False when competitors exist, even if we hold BuyBox)
+                # Use is_buybox_qty1 (scraper or repriced winner) for status:
+                # BuyBox on Qty 1 takes priority over Discounts.
                 sync_sheet_stock_status(
                     sheets_writer,
                     row,
