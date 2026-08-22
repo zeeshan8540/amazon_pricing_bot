@@ -1263,6 +1263,14 @@ def main():
                     previous_tier_qty = tier_qty
                     previous_tier_price = tier_price
                 b2b_results = valid_b2b_results
+                has_mega_discounts = len(b2b_results) > 0
+                sync_sheet_stock_status(
+                    sheets_writer,
+                    row,
+                    seller_inventory_qty if seller_inventory_qty is not None else 1,
+                    is_buybox_qty1=own_seller_win,
+                    has_mega_discounts=has_mega_discounts,
+                )
 
                 if (
                     decision != "UPDATE"
