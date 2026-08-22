@@ -1239,13 +1239,16 @@ def main():
                 output_data["computed_margin_pct"] = push_metrics["computed_margin_pct"] / 100.0
                 output_data["computed_roi_pct"] = push_metrics["computed_roi_pct"] / 100.0
 
-                # If we already hold BuyBox on Qty 1 OR our Qty 1 pricing decision successfully
-                # undercuts the competitor with healthy ROI (>= TARGET_ROI), we hold/win BuyBox on Qty 1.
-                # BuyBox on 1 quantity takes highest priority over quantity discounts in Column I.
-                if is_buybox_qty1 or (
-                    decision == "UPDATE"
-                    and (push_metrics["computed_roi_pct"]) >= settings.TARGET_ROI
-                ):
+                # If competitor exists on Qty 1: we win BuyBox on Qty 1 ONLY if our pushed price
+                # strictly undercuts the competitor with healthy ROI (>= TARGET_ROI).
+                # If our price is higher than competitor (e.g. competitor is below 2% ROI floor and we
+                # set floor price), we do NOT have BuyBox and preserve the existing status.
+                if non_own_qty1:
+                    is_buybox_qty1 = bool(
+                        price_to_push < target_scraped_price
+                        and (push_metrics["computed_roi_pct"]) >= settings.TARGET_ROI
+                    )
+                elif is_buybox_qty1:
                     is_buybox_qty1 = True
 
                 # Amazon requires every fixed quantity-discount price to be
