@@ -292,15 +292,17 @@ def sync_sheet_stock_status(
     seller_quantity,
     is_buybox_qty1=False,
     has_mega_discounts=False,
+    is_unprofitable=False,
 ):
     """
     Updates Column I (stock_status) strictly adhering to status rules:
     1. If seller_quantity == 0 -> "out of stock"
     2. If is_buybox_qty1 (BuyBox on 1 quantity) -> "BuyBox"
     3. If has_mega_discounts (quantity discounts on Mega Mercato) -> "Discounts"
-    4. If seller_quantity > 0 and status is "out of stock":
+    4. If is_unprofitable (non-profitable product) -> "Random"
+    5. If seller_quantity > 0 and status is "out of stock":
        remove "out of stock" -> set to ""
-    5. Otherwise -> Preserve existing written status as-is (NEVER remove or clear written status!)
+    6. Otherwise -> Preserve existing written status as-is (NEVER remove or clear written status!)
     """
     original = str(row.get("original_stock_status", row.get("stock_status", ""))).strip()
     current = str(row.get("stock_status", original)).strip()
@@ -311,6 +313,8 @@ def sync_sheet_stock_status(
         target_status = "BuyBox"
     elif has_mega_discounts:
         target_status = "Discounts"
+    elif is_unprofitable:
+        target_status = "Random"
     elif original.casefold() == "out of stock" or current.casefold() == "out of stock":
         # Out of stock resolved because inventory is now present
         target_status = ""
@@ -1291,14 +1295,19 @@ def main():
                 has_mega_discounts = any(
                     is_own_seller(tier.get("desc", "")) for tier in b2b_results
                 )
+                # Non-profitable product: competitor exists on Qty 1 selling below our 2% floor price,
+                # we do not win BuyBox on Qty 1, and no profitable quantity discounts exist.
+                is_unprofitable = bool(non_own_qty1 and not is_buybox_qty1 and not has_mega_discounts)
+
                 # Use is_buybox_qty1 (scraper or repriced winner) for status:
-                # BuyBox on Qty 1 takes priority over Discounts.
+                # BuyBox on Qty 1 takes priority over Discounts and Random.
                 sync_sheet_stock_status(
                     sheets_writer,
                     row,
                     seller_inventory_qty if seller_inventory_qty is not None else 1,
                     is_buybox_qty1=is_buybox_qty1,
                     has_mega_discounts=has_mega_discounts,
+                    is_unprofitable=is_unprofitable,
                 )
 
                 if (
@@ -1398,6 +1407,7 @@ def main():
                                 int(output_data["seller_central_qty_after"]),
                                 is_buybox_qty1=is_buybox_qty1,
                                 has_mega_discounts=has_mega_discounts,
+                                is_unprofitable=is_unprofitable,
                             )
                         except Exception as exc:
                             inventory_ok = False
@@ -1494,6 +1504,7 @@ def main():
                                     int(output_data["seller_central_qty_after"]),
                                     is_buybox_qty1=is_buybox_qty1,
                                     has_mega_discounts=has_mega_discounts,
+                                    is_unprofitable=is_unprofitable,
                                 )
                             except Exception as exc:
                                 update_res["status"] = "FAILED"
@@ -1676,12 +1687,14 @@ def main():
                                     has_mega_discounts = True
                                     break
 
+                        is_unprofitable = bool(observations and not is_buybox_qty1 and not has_mega_discounts)
                         sync_sheet_stock_status(
                             sheets_writer,
                             row,
                             seller_inventory_qty if seller_inventory_qty is not None else 1,
                             is_buybox_qty1=is_buybox_qty1,
                             has_mega_discounts=has_mega_discounts,
+                            is_unprofitable=is_unprofitable,
                         )
 
                         eligible_tiers = [{"qty": t["qty"], "price": t["price"]} for t in b2b_tiers if t.get("price")]
