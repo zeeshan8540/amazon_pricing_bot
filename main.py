@@ -286,9 +286,6 @@ def run_seller_only(worklist, sheets_client, sheets_writer, dry_run=False):
         bridge.stop()
 
 
-BOT_DYNAMIC_STATUSES = {"out of stock", "buybox", "discounts", ""}
-
-
 def sync_sheet_stock_status(
     sheets_writer,
     row,
@@ -299,10 +296,11 @@ def sync_sheet_stock_status(
     """
     Updates Column I (stock_status) strictly adhering to status rules:
     1. If seller_quantity == 0 -> "out of stock"
-    2. If is_buybox_qty1 (BuyBox on 1 quantity) -> "BuyBox" (replaces Discounts, out of stock, etc.)
-    3. If has_mega_discounts (quantity discounts on Mega Mercato) -> "Discounts" (replaces BuyBox, out of stock, etc.)
-    4. If seller_quantity > 0 and no BuyBox/Discounts, but status was dynamic -> ""
-    5. Otherwise -> Preserve custom status (e.g. "Not Listed", "Restricted", user notes)
+    2. If is_buybox_qty1 (BuyBox on 1 quantity) -> "BuyBox"
+    3. If has_mega_discounts (quantity discounts on Mega Mercato) -> "Discounts"
+    4. If seller_quantity > 0 and status is "out of stock":
+       remove "out of stock" -> set to ""
+    5. Otherwise -> Preserve existing written status as-is (NEVER remove or clear written status!)
     """
     original = str(row.get("original_stock_status", row.get("stock_status", ""))).strip()
     current = str(row.get("stock_status", original)).strip()
@@ -313,11 +311,11 @@ def sync_sheet_stock_status(
         target_status = "BuyBox"
     elif has_mega_discounts:
         target_status = "Discounts"
-    elif current.casefold() in BOT_DYNAMIC_STATUSES or original.casefold() in BOT_DYNAMIC_STATUSES:
-        # Clear dynamic status when no longer active
+    elif original.casefold() == "out of stock" or current.casefold() == "out of stock":
+        # Out of stock resolved because inventory is now present
         target_status = ""
     else:
-        # Preserve custom non-dynamic status (e.g. "Not Listed", "Restricted", user notes)
+        # Preserve whatever status was already written in Column I (never clear written status!)
         target_status = original if original else current
 
     row["stock_status"] = target_status
