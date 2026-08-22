@@ -291,8 +291,11 @@ class SheetsWriter:
             new_val = str(stock_status or "").strip()
             orig_val = str(original_stock_status or "").strip() if original_stock_status is not None else None
 
-            # Only append Column I to payload if it explicitly changed from the original status!
-            if orig_val is None or new_val != orig_val:
+            # Only append Column I to payload if it explicitly changed from the original status.
+            # Use case-insensitive comparison to avoid rewriting when only casing differs
+            # (e.g. 'DISCOUNTS' vs 'Discounts' should be treated as equal to prevent churn).
+            changed = orig_val is None or new_val.casefold() != orig_val.casefold()
+            if changed:
                 range_i = f"{STOCK_STATUS_COL}{row_idx}:{STOCK_STATUS_COL}{row_idx}"
                 self._validate_range(range_i, STOCK_STATUS_COL, STOCK_STATUS_COL)
                 payload.append({"range": range_i, "values": [[new_val]]})

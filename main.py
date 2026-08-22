@@ -1215,6 +1215,8 @@ def main():
                 if non_own_qty1:
                     lowest_comp = min(non_own_qty1, key=lambda x: float(x.get("price", 999999)))
                     target_scraped_price = float(lowest_comp["price"])
+                    # own_seller_win controls pricing logic (False = undercut competitors);
+                    # is_buybox_qty1 (set by scraper) controls the Column I BuyBox status.
                     own_seller_win = False
                 else:
                     target_scraped_price = scraped_price
@@ -1264,11 +1266,13 @@ def main():
                     previous_tier_price = tier_price
                 b2b_results = valid_b2b_results
                 has_mega_discounts = len(b2b_results) > 0
+                # Use is_buybox_qty1 (scraper-detected) for status, NOT own_seller_win
+                # (own_seller_win is False when competitors exist, even if we hold BuyBox)
                 sync_sheet_stock_status(
                     sheets_writer,
                     row,
                     seller_inventory_qty if seller_inventory_qty is not None else 1,
-                    is_buybox_qty1=own_seller_win,
+                    is_buybox_qty1=is_buybox_qty1,
                     has_mega_discounts=has_mega_discounts,
                 )
 
