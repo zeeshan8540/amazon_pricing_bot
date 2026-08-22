@@ -1209,10 +1209,21 @@ def main():
                 # E. Decide Standard Price using rules engine (always enforces 2% ROI floor if unprofitable)
                 unit_cost = float(row.get("cost") or row.get("source_cost") or row.get("prime_cost") or 0.0)
                 weight = float(row.get("weight_lbs") or row.get("weight") or 0.0)
-                own_seller_win = bool(base_result and base_result.get("own_seller"))
+
+                # Select lowest non-own competitor offer for Quantity 1 to undercut
+                qty1_obs = [obs for obs in observations if int(obs.get("qty", 1)) == 1]
+                non_own_qty1 = [obs for obs in qty1_obs if not is_own_seller(obs.get("seller", ""))]
+
+                if non_own_qty1:
+                    lowest_comp = min(non_own_qty1, key=lambda x: float(x.get("price", 999999)))
+                    target_scraped_price = float(lowest_comp["price"])
+                    own_seller_win = False
+                else:
+                    target_scraped_price = scraped_price
+                    own_seller_win = is_buybox_qty1
 
                 decision, reason, price_to_push = evaluate_pricing_decision(
-                    scraped_price, current_sc_price, unit_cost, weight, own_seller=own_seller_win
+                    target_scraped_price, current_sc_price, unit_cost, weight, own_seller=own_seller_win
                 )
 
                 push_metrics = calculate_pricing_metrics(unit_cost, price_to_push, weight)

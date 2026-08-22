@@ -79,13 +79,15 @@ def evaluate_pricing_decision(
                 return "SKIP", f"Current price ${current_price:.2f} matches target price ${undercut_price:.2f} (Competitor - $0.10, ROI {undercut_roi:.2f}%)", current_price
             return "UPDATE", f"Target price ${undercut_price:.2f} undercuts competitor (${scraped_competitor_price:.2f}) by $0.10 with healthy ROI ({undercut_roi:.2f}%)", undercut_price
 
-    # 6. If current price is ALREADY profitable (ROI >= 2.0%), DO NOT decrease price!
+        # Competitor exists but undercut price is below 2.0% ROI floor!
+        # Set price to 2.0% ROI floor price to remain as competitive as possible above 2.0% ROI floor.
+        if abs(current_price - floor_price) < 0.01:
+            return "SKIP", f"Current price ${current_price:.2f} matches 2.0% ROI floor price ${floor_price:.2f} (Competitor ${scraped_competitor_price:.2f} is below 2% ROI floor)", current_price
+        return "UPDATE", f"Competitor price ${scraped_competitor_price:.2f} is below 2.0% ROI floor; setting price to floor price ${floor_price:.2f}", floor_price
+
+    # 6. If no competitor price exists:
     if current_roi >= target_roi and current_price >= floor_price:
-        reason = (
-            f"Updating base price to ${current_price:.2f} and Business price to ${current_price:.2f} "
-            f"(healthy ROI {current_roi:.2f}%)."
-        )
-        return "UPDATE", reason, current_price
+        return "SKIP", f"No competitor; keeping current price ${current_price:.2f} (healthy ROI {current_roi:.2f}%)", current_price
 
     # 7. Unprofitable / Below 2% ROI: Always set to 2.0% ROI Floor Price!
     target_price = floor_price
