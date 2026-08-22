@@ -53,6 +53,18 @@ class Settings:
     AMAZON_REFERRAL_FEE_PCT = float(os.getenv("AMAZON_REFERRAL_FEE_PCT", 15.0))
     SHIPPING_COST_PER_ITEM = float(os.getenv("SHIPPING_COST_PER_ITEM", 0.0))
 
+    # Inventory / Quantity Rules
+    # Minimum sellable source units after applying the multiplier before the bot
+    # treats a product as out-of-stock and sets Seller Central FBM qty to 0.
+    MIN_SOURCE_UNITS = int(os.getenv("MIN_SOURCE_UNITS", 50))
+    # Divisor applied to source units to derive the conservative FBM listing qty.
+    # e.g. 2 means we list half of available source units.
+    INVENTORY_SAFETY_DIVISOR = int(os.getenv("INVENTORY_SAFETY_DIVISOR", 2))
+    # Maximum number of B2B quantity-discount tiers to apply per listing.
+    MAX_DISCOUNT_TIERS = int(os.getenv("MAX_DISCOUNT_TIERS", 5))
+    # Maximum quantity the bot will check in the Amazon Business Prime offers panel.
+    MAX_QUANTITY_CHECK = int(os.getenv("MAX_QUANTITY_CHECK", 30))
+
     def validate(self, dry_run: bool) -> None:
         """Fail early on configuration that would produce unsafe partial runs."""
         errors = []

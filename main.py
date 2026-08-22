@@ -833,18 +833,21 @@ def main():
                 else:
                     try:
                         stock_plan = calculate_seller_quantity(
-                            stock_result["total_stock"], multiplier
+                            stock_result["total_stock"], multiplier,
+                            minimum_source_units=settings.MIN_SOURCE_UNITS,
+                            safety_divisor=settings.INVENTORY_SAFETY_DIVISOR,
                         )
                         seller_inventory_qty = stock_plan["seller_quantity"]
-                        if stock_plan["source_units"] < 50:
+                        if stock_plan["source_units"] < settings.MIN_SOURCE_UNITS:
                             low_stock_plan = stock_plan
                             logger.info(
                                 "SPR row %s has only %s sellable source units after "
-                                "dividing total stock by x%s (< 50). Skipping cost, "
+                                "dividing total stock by x%s (< %s). Skipping cost, "
                                 "weight, ROI, and Business Prime discount checks.",
                                 row_idx,
                                 stock_plan["source_units"],
                                 multiplier,
+                                settings.MIN_SOURCE_UNITS,
                             )
                         else:
                         # Normal pricing runs use the same SPR financial sync as
@@ -886,19 +889,20 @@ def main():
                 output_data["decision_reason"] = (
                     f"SPR stock after x{multiplier} is {low_stock_plan['source_units']}, "
                     + (
-                        "below 50; recorded Out of Stock in Google Sheets; "
+                        f"below {settings.MIN_SOURCE_UNITS}; recorded Out of Stock in Google Sheets; "
                         "Seller Central was not changed."
                         if args.sheet_only
-                        else "below 50; set Seller Central FBM quantity to 0."
+                        else f"below {settings.MIN_SOURCE_UNITS}; set Seller Central FBM quantity to 0."
                     )
                 )
                 output_data["seller_central_price_before"] = current_sc_price
                 output_data["seller_central_price_after"] = current_sc_price
                 if args.sheet_only:
                     logger.info(
-                        "Sheet-only row %s: SPR stock is below 50; recording the "
+                        "Sheet-only row %s: SPR stock is below %s; recording the "
                         "result without changing Seller Central inventory.",
                         row_idx,
+                        settings.MIN_SOURCE_UNITS,
                     )
                     inventory_result = {
                         "status": "DRY_RUN_SKIPPED", "qty_after": 0, "error_msg": ""
@@ -967,13 +971,17 @@ def main():
                 }
             else:
                 # Scrape details from Amazon Business Prime using link parameter.
-                max_business_qty = business_quantity_limit(row.get("weight_lbs", 0))
+                max_business_qty = business_quantity_limit(
+                    row.get("weight_lbs", 0),
+                    absolute_max=settings.MAX_QUANTITY_CHECK,
+                )
                 logger.info(
                     "Row %s phase 2/4: column M weight is %.4f LB; checking "
-                    "Business Prime only through quantity %s (floor(50 / LB), cap 30)...",
+                    "Business Prime only through quantity %s (floor(50 / LB), cap %s)...",
                     row_idx,
                     row.get("weight_lbs", 0),
                     max_business_qty,
+                    settings.MAX_QUANTITY_CHECK,
                 )
                 link = row.get("link", "")
                 scrape_res = scraper.scrape_asin_details(
@@ -1201,7 +1209,7 @@ def main():
                         b2b_results.append(exact_tier)
                     elif roi >= settings.TARGET_ROI:
                         b2b_results.append(dict(tier))
-                    if len(b2b_results) >= 5:
+                    if len(b2b_results) >= settings.MAX_DISCOUNT_TIERS:
                         break
 
                 # E. Decide Standard Price using rules engine (always enforces 2% ROI floor if unprofitable)
@@ -1610,13 +1618,20 @@ def main():
                         item_number = row.get("item_number", "")
                         stock_result = source_scraper.check_stock(item_number)
                         if stock_result["status"] == "SUCCESS":
-                            stock_plan = calculate_seller_quantity(stock_result["total_stock"], multiplier)
+                            stock_plan = calculate_seller_quantity(
+                                stock_result["total_stock"], multiplier,
+                                minimum_source_units=settings.MIN_SOURCE_UNITS,
+                                safety_divisor=settings.INVENTORY_SAFETY_DIVISOR,
+                            )
                             seller_inventory_qty = stock_plan["seller_quantity"]
-                            if stock_plan["source_units"] >= 50:
+                            if stock_plan["source_units"] >= settings.MIN_SOURCE_UNITS:
                                 financials = refresh_spr_financials(sheets_client, sheets_writer, row, stock_result, dry_run=dry_run)
                                 current_sc_price = financials["price"]
 
-                    max_business_qty = business_quantity_limit(row.get("weight_lbs", 0))
+                    max_business_qty = business_quantity_limit(
+                        row.get("weight_lbs", 0),
+                        absolute_max=settings.MAX_QUANTITY_CHECK,
+                    )
                     link = row.get("link", "")
                     scrape_res = scraper.scrape_asin_details(asin, link, max_quantity=max_business_qty)
 
