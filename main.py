@@ -1273,7 +1273,12 @@ def main():
                     previous_tier_qty = tier_qty
                     previous_tier_price = tier_price
                 b2b_results = valid_b2b_results
-                has_mega_discounts = len(b2b_results) > 0
+                # has_mega_discounts must ONLY be True when Mega Mercato (own seller)
+                # has a valid quantity discount applied. Competitor tiers (BestSource,
+                # Boston Mart, etc.) must NOT trigger the 'Discounts' column I status.
+                has_mega_discounts = any(
+                    is_own_seller(tier.get("desc", "")) for tier in b2b_results
+                )
                 # Use is_buybox_qty1 (scraper-detected) for status, NOT own_seller_win
                 # (own_seller_win is False when competitors exist, even if we hold BuyBox)
                 sync_sheet_stock_status(
