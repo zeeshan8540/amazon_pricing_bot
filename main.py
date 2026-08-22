@@ -1393,6 +1393,8 @@ def main():
                                 sheets_writer,
                                 row,
                                 int(output_data["seller_central_qty_after"]),
+                                is_buybox_qty1=is_buybox_qty1,
+                                has_mega_discounts=has_mega_discounts,
                             )
                         except Exception as exc:
                             inventory_ok = False
@@ -1487,6 +1489,8 @@ def main():
                                     sheets_writer,
                                     row,
                                     int(output_data["seller_central_qty_after"]),
+                                    is_buybox_qty1=is_buybox_qty1,
+                                    has_mega_discounts=has_mega_discounts,
                                 )
                             except Exception as exc:
                                 update_res["status"] = "FAILED"
