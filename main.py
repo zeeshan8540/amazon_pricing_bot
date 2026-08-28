@@ -1289,12 +1289,9 @@ def main():
                     previous_tier_qty = tier_qty
                     previous_tier_price = tier_price
                 b2b_results = valid_b2b_results
-                # has_mega_discounts must ONLY be True when Mega Mercato (own seller)
-                # has a valid quantity discount applied. Competitor tiers (BestSource,
-                # Boston Mart, etc.) must NOT trigger the 'Discounts' column I status.
-                has_mega_discounts = any(
-                    is_own_seller(tier.get("desc", "")) for tier in b2b_results
-                )
+                # has_mega_discounts is True whenever valid profitable quantity discount tiers
+                # exist in b2b_results to be applied to Seller Central for Mega Mercato.
+                has_mega_discounts = bool(b2b_results)
                 # Non-profitable product: competitor exists on Qty 1 selling below our 2% floor price,
                 # we do not win BuyBox on Qty 1, and no profitable quantity discounts exist.
                 is_unprofitable = bool(non_own_qty1 and not is_buybox_qty1 and not has_mega_discounts)
