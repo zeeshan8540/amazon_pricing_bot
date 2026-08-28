@@ -61,14 +61,11 @@ def seller_product_not_found(result_or_error):
 
 
 def mark_seller_product_not_listed(sheets_writer, row):
-    """Persist a Seller Central no-result outcome and continue safely."""
-    sheets_writer.write_stock_status(row["row_idx"], "Not Listed")
-    row["stock_status"] = "Not Listed"
-    logger.info(
-        "No product found in Seller Central for %s. Wrote 'Not Listed' to "
-        "column I on row %s; moving to the next product.",
-        row["asin"],
-        row["row_idx"],
+    """Log a Seller Central no-result outcome and continue safely without overwriting column I."""
+    logger.warning(
+        "No product found in Seller Central for %s (row %s). Leaving column I status unchanged and moving to next product.",
+        row.get("asin"),
+        row.get("row_idx"),
     )
 
 
