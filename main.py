@@ -1289,11 +1289,17 @@ def main():
                     previous_tier_qty = tier_qty
                     previous_tier_price = tier_price
                 b2b_results = valid_b2b_results
-                # has_mega_discounts is True whenever valid profitable quantity discount tiers
-                # exist in b2b_results to be applied to Seller Central for Mega Mercato.
-                has_mega_discounts = bool(b2b_results)
+                # has_mega_discounts is True ONLY when Mega Mercato is on BuyBox for >1 Quantity:
+                # 1. Mega Mercato was already on discounts on Amazon with healthy ROI, OR
+                # 2. Bot gets/wins the discounts after undercutting the competitor price with healthy ROI.
+                # Stale/old "Applied Discounts" preserved from the sheet do NOT trigger "Discounts" status
+                # if we are not winning BuyBox on Amazon for >1 Quantity.
+                has_mega_discounts = any(
+                    tier.get("desc") and "Applied Discount" not in str(tier.get("desc", ""))
+                    for tier in b2b_results
+                )
                 # Non-profitable product: competitor exists on Qty 1 selling below our 2% floor price,
-                # we do not win BuyBox on Qty 1, and no profitable quantity discounts exist.
+                # we do not win BuyBox on Qty 1, and we do not win BuyBox on >1 Quantity discounts.
                 is_unprofitable = bool(non_own_qty1 and not is_buybox_qty1 and not has_mega_discounts)
 
                 # Use is_buybox_qty1 (scraper or repriced winner) for status:
