@@ -83,6 +83,34 @@ async function runSellerCentralBridgeJob(job) {
     return Number.isFinite(value) ? value : 0;
   }
 
+  function calculateTierRoi(qty, price, unitCost, weight, feePct = 0.15) {
+    const q = Math.max(1, Number(qty) || 1);
+    const p = Math.max(0, Number(price) || 0);
+    const c = Math.max(0, Number(unitCost) || 0);
+    const w = Math.max(0, Number(weight) || 0);
+
+    const totalWeight = q * w;
+    const totalBuyCost = q * c;
+    const totalRevenue = q * p;
+
+    let tierShipping = 10.50;
+    if (totalWeight <= 20.0) {
+      tierShipping = 10.50;
+    } else if (totalWeight <= 50.0) {
+      tierShipping = totalWeight * 0.55;
+    } else {
+      tierShipping = totalWeight * 0.60;
+    }
+
+    if (totalBuyCost <= 25.0) {
+      tierShipping += 1.50;
+    }
+
+    const tierTotalLandedCost = tierShipping + totalBuyCost;
+    const tierProfit = (totalRevenue * (1.0 - feePct)) - tierTotalLandedCost;
+    return tierTotalLandedCost > 0 ? (tierProfit / tierTotalLandedCost * 100.0) : 0.0;
+  }
+
   function insideHeaderOrNav(element) {
     let curr = element;
     for (let d = 0; curr && d < 15; d++) {
@@ -1192,11 +1220,53 @@ async function runSellerCentralBridgeJob(job) {
         if (requestedTiers.length >= 5) break;
       }
     }
-    const preserveExistingDiscounts = Boolean(job.preserve_existing_discounts);
+    let preserveExistingDiscounts = Boolean(job.preserve_existing_discounts);
     const existingFields = thresholdInputs(panel);
     const existingPrices = existingFields.prices.filter((input) => (
       input !== businessPrice && input !== standardPrice
     ));
+
+    const unitCost = Number(job.unit_cost || job.prime_cost || job.cost || 0);
+    const unitWeight = Number(job.weight_lbs || job.weight || 0);
+    const targetRoi = Number(job.target_roi ?? 2.0);
+
+    // If preserving existing discounts, verify live active tiers in Seller Central
+    if (preserveExistingDiscounts && unitCost > 0) {
+      const activeSellerTiers = [];
+      const thresholdCount = Math.min(existingFields.quantities.length, existingPrices.length);
+      for (let i = 0; i < thresholdCount; i++) {
+        const tQty = Number(existingFields.quantities[i]?.value || 0);
+        const tPrice = parsePrice(existingPrices[i]);
+        if (Number.isInteger(tQty) && tQty > 1 && tPrice > 0) {
+          const roi = calculateTierRoi(tQty, tPrice, unitCost, unitWeight);
+          activeSellerTiers.push({
+            qty: tQty,
+            price: tPrice,
+            roi_pct: roi,
+            is_profitable: roi >= targetRoi,
+          });
+        }
+      }
+
+      if (activeSellerTiers.length > 0) {
+        const hasUnprofitableTier = activeSellerTiers.some((t) => !t.is_profitable);
+        if (hasUnprofitableTier) {
+          // Filter out unprofitable tiers (< targetRoi), keep only profitable ones (>= targetRoi)
+          const profitableTiers = activeSellerTiers.filter((t) => t.is_profitable);
+          requestedTiers.length = 0;
+          for (const pt of profitableTiers) {
+            requestedTiers.push({
+              qty: pt.qty,
+              price: pt.price,
+              roi_pct: pt.roi_pct,
+            });
+          }
+          // Turn off preserveExistingDiscounts so extension clears unprofitable tiers and commits only >= 2% tiers
+          preserveExistingDiscounts = false;
+        }
+      }
+    }
+
     const businessAlreadyMatches = removeBusinessPrice
       ? compact(businessPrice.value) === ""
       : Math.abs(parsePrice(businessPrice) - Number(job.price)) < 0.01;

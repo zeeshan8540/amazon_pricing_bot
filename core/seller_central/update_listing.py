@@ -169,6 +169,9 @@ class SellerCentralUpdater:
         eligible_tiers: List[Dict[str, Any]] = None,
         preserve_existing_discounts: bool = False,
         update_price: bool = True,
+        unit_cost: float = None,
+        weight_lbs: float = None,
+        target_roi: float = None,
     ) -> dict:
         """
         Pushes price/quantity updates and B2B discounts to Seller Central.

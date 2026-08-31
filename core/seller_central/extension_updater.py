@@ -36,6 +36,9 @@ class SellerCentralExtensionUpdater:
         update_price=True,
         eligible_tiers=None,
         preserve_existing_discounts=False,
+        unit_cost=None,
+        weight_lbs=None,
+        target_roi=None,
     ):
         del driver
         sku = str(sku).strip().upper()
@@ -141,6 +144,9 @@ class SellerCentralExtensionUpdater:
                     preserve_existing_discounts=preserve_existing_discounts,
                     update_price=update_price,
                     remove_business_price=remove_business_price,
+                    unit_cost=unit_cost,
+                    weight_lbs=weight_lbs,
+                    target_roi=target_roi,
                 )
                 status = str(raw.get("status") or "FAILED")
                 error_msg = str(raw.get("error_msg") or "")

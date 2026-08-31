@@ -249,10 +249,14 @@ def run_seller_only(worklist, sheets_client, sheets_writer, dry_run=False):
                 len(eligible),
                 asin,
             )
+            unit_cost_val = float(row.get("cost") or row.get("source_cost") or row.get("prime_cost") or 0.0)
+            weight_val = float(row.get("weight_lbs") or row.get("weight") or 0.0)
             result = updater.update_listing(
                 asin,
                 current_price,
                 tiers_to_apply=eligible,
+                unit_cost=unit_cost_val,
+                weight_lbs=weight_val,
             )
             if result.get("status") not in ("SUCCESS", "DRY_RUN_SKIPPED"):
                 if seller_product_not_found(result):
@@ -522,6 +526,8 @@ def run_spr_sync(worklist, sheets_client, sheets_writer, dry_run=False):
             # discounts are deliberately preserved because this mode does not
             # perform a new Business Prime discount analysis.
             tiers_to_apply = [{"preserve_existing_discounts": True}]
+            unit_cost_val = float(row.get("cost") or row.get("source_cost") or row.get("prime_cost") or 0.0)
+            weight_val = float(row.get("weight_lbs") or row.get("weight") or 0.0)
             try:
                 result = price_updater.update_listing(
                     asin,
@@ -529,6 +535,8 @@ def run_spr_sync(worklist, sheets_client, sheets_writer, dry_run=False):
                     qty=quantity,
                     tiers_to_apply=tiers_to_apply,
                     update_price=True,
+                    unit_cost=unit_cost_val,
+                    weight_lbs=weight_val,
                 )
             except Exception as exc:
                 failed = True
@@ -1487,6 +1495,8 @@ def main():
                                 qty=seller_inventory_qty if combined_seller_update else None,
                                 driver=sc_driver,
                                 tiers_to_apply=b2b_results,
+                                unit_cost=unit_cost,
+                                weight_lbs=weight,
                             )
                     if combined_seller_update:
                         output_data["seller_central_qty_after"] = update_res.get(
@@ -1706,6 +1716,8 @@ def main():
                                 eligible_tiers=eligible_tiers,
                                 preserve_existing_discounts=True,
                                 update_price=True,
+                                unit_cost=unit_cost,
+                                weight_lbs=weight,
                             )
                             if up_res.get("status") == "SUCCESS":
                                 output_data["update_status"] = "UPDATED"

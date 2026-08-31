@@ -191,6 +191,9 @@ class SellerCentralExtensionBridgeSession:
         preserve_existing_discounts=False,
         update_price=True,
         remove_business_price=False,
+        unit_cost=None,
+        weight_lbs=None,
+        target_roi=None,
     ):
         if not self.server:
             raise RuntimeError("Seller Central extension bridge is not running")
@@ -204,6 +207,9 @@ class SellerCentralExtensionBridgeSession:
             "preserve_existing_discounts": bool(preserve_existing_discounts),
             "update_price": bool(update_price),
             "remove_business_price": bool(remove_business_price),
+            "unit_cost": float(unit_cost) if unit_cost is not None else None,
+            "weight_lbs": float(weight_lbs) if weight_lbs is not None else None,
+            "target_roi": float(target_roi) if target_roi is not None else getattr(settings, "TARGET_ROI", 2.0),
             "url": (
                 "https://sellercentral.amazon.com/myinventory/inventory"
                 "?fulfilledBy=all&page=1&pageSize=50&searchField=all"
