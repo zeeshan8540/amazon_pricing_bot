@@ -238,3 +238,74 @@ class SheetsClient:
         if price <= 0:
             raise ValueError(f"Column N{row_idx} did not return a valid base price")
         return round(price, 2)
+
+    def fetch_secondary_price_map(self, spreadsheet_id: str = None, tab_name: str = None) -> Dict[str, float]:
+        """
+        Fetch SPR item prices from a secondary spreadsheet in one fast API call.
+        Returns a dict mapping normalized SPR Item Code -> float unit price.
+        Handles both header-based columns and standard Column A (Code) / Column B (Price) layouts.
+        """
+        target_id = spreadsheet_id or self.spreadsheet_id
+        target_tab = tab_name or "Sheet1"
+        try:
+            target_id = str(target_id or "").strip()
+            if not target_id:
+                raise ValueError("No secondary spreadsheet ID provided")
+            if "/d/" in target_id:
+                target_id = target_id.split("/d/")[1].split("/")[0]
+
+            logger.info(f"Opening secondary price spreadsheet: {target_id} (tab: {target_tab})")
+            ss = self.client.open_by_key(target_id)
+            try:
+                worksheet = ss.worksheet(target_tab)
+            except Exception:
+                worksheet = ss.get_worksheet(0)
+
+            all_data = worksheet.get_all_values()
+            if not all_data:
+                logger.warning("Secondary price sheet is empty.")
+                return {}
+
+            item_col_idx = 0
+            price_col_idx = 1
+            start_row_idx = 0
+
+            # Inspect first 4 rows for headers
+            for r_idx in range(min(4, len(all_data))):
+                row_cells = [str(c).strip().lower() for c in all_data[r_idx]]
+                code_matches = [i for i, c in enumerate(row_cells) if any(k in c for k in ["item number", "item #", "item code", "item", "code", "spr", "sku", "part"])]
+                new_price_matches = [i for i, c in enumerate(row_cells) if "new" in c and any(p in c for p in ["price", "cost", "unit", "rate"])]
+                generic_price_matches = [i for i, c in enumerate(row_cells) if any(p in c for p in ["price", "cost", "unit", "rate"]) and "current" not in c]
+                
+                if code_matches and (new_price_matches or generic_price_matches):
+                    item_col_idx = code_matches[0]
+                    price_col_idx = new_price_matches[0] if new_price_matches else generic_price_matches[-1]
+                    start_row_idx = r_idx + 1
+                    logger.info(f"Detected secondary sheet headers on row {r_idx+1}: Item Col={item_col_idx+1} ({row_cells[item_col_idx]}), Price Col={price_col_idx+1} ({row_cells[price_col_idx]})")
+                    break
+
+            price_map = {}
+            for row in all_data[start_row_idx:]:
+                if len(row) <= max(item_col_idx, price_col_idx):
+                    continue
+                raw_code = str(row[item_col_idx]).strip()
+                raw_price = str(row[price_col_idx]).replace("$", "").replace(",", "").strip()
+                if not raw_code:
+                    continue
+                try:
+                    price_val = float(raw_price)
+                    if price_val > 0:
+                        clean_code = raw_code.upper()
+                        price_map[clean_code] = price_val
+                        strip_code = "".join(c for c in clean_code if c.isalnum() or c in "-_")
+                        if strip_code:
+                            price_map[strip_code] = price_val
+                except (ValueError, TypeError):
+                    continue
+
+            logger.info(f"Loaded {len(price_map)} SPR item prices from secondary sheet.")
+            return price_map
+        except Exception as exc:
+            logger.error(f"Failed to fetch secondary price map from spreadsheet {target_id}: {exc}")
+            raise
+

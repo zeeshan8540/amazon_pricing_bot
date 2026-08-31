@@ -141,6 +141,29 @@ def parse_args():
             "discount tiers to Google Sheets, and never update Seller Central"
         ),
     )
+    parser.add_argument(
+        "--spr-price-sync",
+        dest="spr_price_sync",
+        action="store_true",
+        help=(
+            "Compare SPR item numbers against a secondary price sheet and reprice "
+            "only products whose SPR price has increased"
+        ),
+    )
+    parser.add_argument(
+        "--price-sheet-id",
+        dest="price_sheet_id",
+        type=str,
+        default=None,
+        help="Google Spreadsheet ID or URL of the secondary SPR price sheet",
+    )
+    parser.add_argument(
+        "--price-sheet-tab",
+        dest="price_sheet_tab",
+        type=str,
+        default=None,
+        help="Worksheet tab name for the secondary SPR price sheet",
+    )
     return parser.parse_args()
 
 
@@ -594,11 +617,11 @@ def run_spr_sync(worklist, sheets_client, sheets_writer, dry_run=False):
 def main():
     args = parse_args()
     selected_modes = sum(
-        bool(value) for value in (args.seller_only, args.spr_sync, args.sheet_only)
+        bool(value) for value in (args.seller_only, args.spr_sync, args.sheet_only, args.spr_price_sync)
     )
     if selected_modes > 1:
         logger.error(
-            "Use only one workflow mode: --seller-only, --spr-sync, or --sheet-only."
+            "Use only one workflow mode: --seller-only, --spr-sync, --sheet-only, or --spr-price-sync."
         )
         return 2
     if args.sheet_only and args.dry_run:
@@ -617,10 +640,11 @@ def main():
     # disabled for this mode below.
     dry_run = False if args.sheet_only else (True if args.dry_run else settings.DRY_RUN)
     logger.info(
-        "Starting repricer bot run: %s (Dry-Run: %s, Sheet-Only: %s)",
+        "Starting repricer bot run: %s (Dry-Run: %s, Sheet-Only: %s, SPR-Price-Sync: %s)",
         RUN_ID,
         dry_run,
         args.sheet_only,
+        args.spr_price_sync,
     )
 
     try:
@@ -647,6 +671,24 @@ def main():
     except Exception as e:
         logger.critical(f"Failed to initialize Google Sheets client: {e}. Aborting run.")
         return 1
+
+    secondary_price_map = {}
+    if args.spr_price_sync:
+        price_sheet_id = args.price_sheet_id or getattr(settings, "SECONDARY_PRICE_SHEET_ID", None) or os.getenv("SECONDARY_PRICE_SHEET_ID")
+        price_sheet_tab = args.price_sheet_tab or getattr(settings, "SECONDARY_PRICE_SHEET_TAB", None) or os.getenv("SECONDARY_PRICE_SHEET_TAB") or "Sheet1"
+        if not price_sheet_id:
+            logger.error("--spr-price-sync requires --price-sheet-id (or SECONDARY_PRICE_SHEET_ID in settings/env).")
+            return 2
+        try:
+            logger.info(f"Loading secondary price map from spreadsheet {price_sheet_id} (tab: {price_sheet_tab})...")
+            secondary_price_map = sheets_client.fetch_secondary_price_map(price_sheet_id, price_sheet_tab)
+            logger.info(f"Loaded {len(secondary_price_map)} items from secondary price sheet.")
+            if not secondary_price_map:
+                logger.error("No valid prices could be loaded from the secondary price sheet.")
+                return 1
+        except Exception as exc:
+            logger.error(f"Failed to load secondary price sheet: {exc}")
+            return 1
 
     # Fetch worklist from Google Sheet starting from start_row
     try:
@@ -814,6 +856,49 @@ def main():
                     continue
                 
                 logger.info(f"--- Processing row {row_idx} | ASIN: {asin} | Current SC Price: ${current_sc_price:.2f} | Multiplier: x{multiplier} ---")
+
+                if args.spr_price_sync:
+                    spr_item_num = str(row.get("spr_item_num") or row.get("item_number") or "").strip().upper()
+                    clean_spr_code = "".join(c for c in spr_item_num if c.isalnum() or c in "-_")
+                    
+                    new_spr_price = secondary_price_map.get(spr_item_num) or secondary_price_map.get(clean_spr_code)
+                    if not new_spr_price or new_spr_price <= 0:
+                        logger.warning(
+                            "Row %s (%s): SPR item %s not found in secondary price sheet. Skipping row.",
+                            row_idx, asin, spr_item_num or "(blank)"
+                        )
+                        output_data["decision"] = "SKIP"
+                        output_data["decision_reason"] = f"SPR item {spr_item_num} not in secondary price sheet"
+                        output_data["update_status"] = "NO_CHANGE"
+                        save_checkpoint(RUN_ID, row_idx)
+                        continue
+
+                    mult = int(row.get("multiplier") or 1)
+                    new_pack_cost = round(new_spr_price * mult, 2)
+                    current_cost = float(row.get("cost") or row.get("source_cost") or row.get("prime_cost") or 0.0)
+
+                    if new_pack_cost <= current_cost:
+                        logger.info(
+                            "Row %s (%s): New SPR pack cost $%.2f (Unit $%.2f x%s) is not greater than current cost $%.2f. Skipping row.",
+                            row_idx, asin, new_pack_cost, new_spr_price, mult, current_cost
+                        )
+                        output_data["decision"] = "SKIP"
+                        output_data["decision_reason"] = f"Price did not increase: ${new_pack_cost:.2f} <= ${current_cost:.2f}"
+                        output_data["update_status"] = "NO_CHANGE"
+                        save_checkpoint(RUN_ID, row_idx)
+                        continue
+
+                    logger.info(
+                        "Row %s (%s): SPR cost INCREASED from $%.2f to $%.2f (New SPR Unit $%.2f x%s). Repricing product...",
+                        row_idx, asin, current_cost, new_pack_cost, new_spr_price, mult
+                    )
+                    row["cost"] = new_pack_cost
+                    row["source_cost"] = new_pack_cost
+                    row["prime_cost"] = new_pack_cost
+                    try:
+                        sheets_writer.write_source_cost(row_idx, new_pack_cost)
+                    except Exception as ex_write_cost:
+                        logger.warning("Row %s: Could not write new pack cost to sheet: %s", row_idx, ex_write_cost)
             except Exception as row_init_exc:
                 logger.error("Unexpected error initializing row %s: %s", row_idx, row_init_exc)
                 output_data["update_status"] = "FAILED"
