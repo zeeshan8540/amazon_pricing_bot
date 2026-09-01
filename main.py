@@ -414,6 +414,58 @@ def refresh_spr_financials(sheets_client, sheets_writer, row, stock, dry_run=Fal
     return {"price": current_price, "price_changed": False, "roi_pct": current_roi, "weight_lbs": weight_lbs, "cost": cost}
 
 
+def refresh_secondary_sheet_financials(sheets_client, sheets_writer, row, new_pack_cost, dry_run=False):
+    """
+    For SPR Price Increase Sync: Uses the new pack cost from the secondary sheet
+    and existing weight from the primary sheet (Column M). No SPR Advantage extension is needed.
+    """
+    row_idx = row["row_idx"]
+    weight_lbs = float(row.get("weight_lbs") or row.get("weight") or 0.0)
+    current_price = float(row.get("current_price") or 0.0)
+    cost = float(new_pack_cost)
+
+    if not dry_run:
+        try:
+            sheets_writer.write_source_cost(row_idx, cost)
+        except Exception as cost_exc:
+            logger.warning("Failed to write source cost for row %s: %s", row_idx, cost_exc)
+
+    row["cost"] = cost
+    row["source_cost"] = cost
+    row["prime_cost"] = cost
+    row["weight_lbs"] = weight_lbs
+
+    metrics = calculate_pricing_metrics(cost, current_price, weight_lbs)
+    current_roi = metrics["computed_roi_pct"]
+
+    if current_roi >= 2.0:
+        logger.info(
+            "Row %s ROI is %.2f%% (in-memory); price $%.2f is kept as-is.",
+            row_idx, current_roi, current_price,
+        )
+        return {"price": current_price, "price_changed": False, "roi_pct": current_roi, "weight_lbs": weight_lbs, "cost": cost}
+
+    solved_price = metrics["suggested_sc_price"]
+    if solved_price > 0 and solved_price != current_price:
+        row["current_price"] = solved_price
+        verified_metrics = calculate_pricing_metrics(cost, solved_price, weight_lbs)
+        verified_roi = verified_metrics["computed_roi_pct"]
+        logger.info(
+            "Row %s in-memory price adjusted from $%.2f to $%.2f (ROI=%.2f%%). "
+            "Column N is NOT modified; sheet formulas are untouched.",
+            row_idx, current_price, solved_price, verified_roi,
+        )
+        return {
+            "price": solved_price,
+            "price_changed": True,
+            "roi_pct": verified_roi,
+            "weight_lbs": weight_lbs,
+            "cost": cost,
+        }
+
+    return {"price": current_price, "price_changed": False, "roi_pct": current_roi, "weight_lbs": weight_lbs, "cost": cost}
+
+
 def run_spr_sync(worklist, sheets_client, sheets_writer, dry_run=False):
     """Update SPR metrics, safe price floor, and FBM inventory without Business Prime."""
     if not settings.SOURCE_STOCK_ENABLED:
@@ -736,7 +788,7 @@ def main():
     sc_session = None
     try:
         source_scraper = None
-        if settings.SOURCE_STOCK_ENABLED:
+        if settings.SOURCE_STOCK_ENABLED and not args.spr_price_sync:
             logger.info("Initializing SPR Stock Bridge extension...")
             source_session = ExtensionBridgeSession(
                 host=settings.SOURCE_EXTENSION_HOST,
@@ -889,16 +941,19 @@ def main():
                         continue
 
                     logger.info(
-                        "Row %s (%s): SPR cost INCREASED from $%.2f to $%.2f (New SPR Unit $%.2f x%s). Repricing product...",
+                        "Row %s (%s): SPR cost INCREASED from $%.2f to $%.2f (New SPR Unit $%.2f x%s). Repricing product without SPR Advantage...",
                         row_idx, asin, current_cost, new_pack_cost, new_spr_price, mult
                     )
-                    row["cost"] = new_pack_cost
-                    row["source_cost"] = new_pack_cost
-                    row["prime_cost"] = new_pack_cost
-                    try:
-                        sheets_writer.write_source_cost(row_idx, new_pack_cost)
-                    except Exception as ex_write_cost:
-                        logger.warning("Row %s: Could not write new pack cost to sheet: %s", row_idx, ex_write_cost)
+                    financials = refresh_secondary_sheet_financials(
+                        sheets_client,
+                        sheets_writer,
+                        row,
+                        new_pack_cost,
+                        dry_run=dry_run,
+                    )
+                    current_sc_price = financials["price"]
+                    row["current_price"] = current_sc_price
+                    row["weight_lbs"] = financials["weight_lbs"]
             except Exception as row_init_exc:
                 logger.error("Unexpected error initializing row %s: %s", row_idx, row_init_exc)
                 output_data["update_status"] = "FAILED"
