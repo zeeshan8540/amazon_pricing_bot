@@ -111,12 +111,21 @@ async function runSellerCentralBridgeJob(job) {
     return tierTotalLandedCost > 0 ? (tierProfit / tierTotalLandedCost * 100.0) : 0.0;
   }
 
+  function getClassNameString(element) {
+    if (!element) return "";
+    if (typeof element.className === "string") return element.className;
+    if (element.className && typeof element.className.baseVal === "string") {
+      return element.className.baseVal;
+    }
+    return String(element.getAttribute?.("class") || "");
+  }
+
   function insideHeaderOrNav(element) {
     let curr = element;
     for (let d = 0; curr && d < 15; d++) {
-      const tag = (curr.tagName || "").toLowerCase();
-      const id = (curr.id || "").toLowerCase();
-      const cls = (curr.className || "").toLowerCase();
+      const tag = String(curr.tagName || "").toLowerCase();
+      const id = String(curr.id || "").toLowerCase();
+      const cls = getClassNameString(curr).toLowerCase();
 
       // Side panel / modal headers must NEVER be blocked
       const isPanelContainer = tag.startsWith("kat-panel") || tag.startsWith("kat-side") || tag.startsWith("kat-modal") ||
@@ -694,7 +703,7 @@ async function runSellerCentralBridgeJob(job) {
 
   function isSearchInput(input) {
     if (!input) return true;
-    const identity = `${input.id || ""} ${input.name || ""} ${input.placeholder || ""} ${input.getAttribute("aria-label") || ""} ${input.className || ""}`.toLowerCase();
+    const identity = `${input.id || ""} ${input.name || ""} ${input.placeholder || ""} ${input.getAttribute?.("aria-label") || ""} ${getClassNameString(input)}`.toLowerCase();
     return (
       identity.includes("search") ||
       identity.includes("query") ||
@@ -812,7 +821,7 @@ async function runSellerCentralBridgeJob(job) {
           "input[type='text'], input[type='number'], input:not([type])"
         ).filter((input) => {
           if (!visible(input) || input.disabled || input.readOnly || isSearchInput(input)) return false;
-          const cls = (input.className || input.getAttribute?.("class") || "").toLowerCase();
+          const cls = getClassNameString(input).toLowerCase();
           if (cls.includes("cellinput") || cls.includes("cell-input")) return false;
           const rect = input.getBoundingClientRect?.();
           if (rect && panelLeft > 0 && rect.left < panelLeft) return false;
@@ -923,6 +932,41 @@ async function runSellerCentralBridgeJob(job) {
     return candidatesByText(root, [
       "add more thresholds", "add more threshold", "add threshold", "add more",
     ]);
+  }
+
+  function findThresholdDeleteButtons(root = document) {
+    const selectors = [
+      "kat-button[aria-label*='delete' i]",
+      "kat-button[aria-label*='remove' i]",
+      "kat-button[label*='delete' i]",
+      "kat-button[label*='remove' i]",
+      "kat-button[class*='delete' i]",
+      "kat-button[class*='remove' i]",
+      "button[aria-label*='delete' i]",
+      "button[aria-label*='remove' i]",
+      "button[title*='delete' i]",
+      "button[title*='remove' i]",
+      "button[class*='delete' i]",
+      "[data-test-id*='delete' i]",
+      "[data-test-id*='remove' i]",
+    ];
+    let buttons = deepQueryAll(root, selectors.join(", ")).filter((btn) => visible(btn) && !controlDisabled(btn));
+    if (!buttons.length) {
+      buttons = deepQueryAll(root, "kat-button, button, [role='button'], a").filter((el) => {
+        if (!visible(el) || controlDisabled(el)) return false;
+        const text = compact(
+          el.getAttribute?.("aria-label") || el.getAttribute?.("label") ||
+          el.getAttribute?.("title") || el.textContent || ""
+        ).toLowerCase();
+        const hasTrashChild = Boolean(deepQueryAll(el, "kat-icon, svg, i").find((icon) => {
+          const iconName = String(icon.getAttribute?.("name") || getClassNameString(icon) || "").toLowerCase();
+          return iconName.includes("trash") || iconName.includes("delete") || iconName.includes("remove");
+        }));
+        return text === "delete" || text === "remove" || text.includes("delete threshold") ||
+          text.includes("remove threshold") || hasTrashChild;
+      });
+    }
+    return buttons;
   }
 
   async function waitForThresholdCount(expected, timeoutMs = 6000) {
@@ -1336,47 +1380,58 @@ async function runSellerCentralBridgeJob(job) {
       }
     }
 
-    if (!removeBusinessPrice && !preserveExistingDiscounts) {
-      for (let deleteCount = 0; deleteCount < 10; deleteCount += 1) {
-        const button = exactActionByText(panel, ["delete"]);
-        if (!button) break;
-        button.click();
-        await sleep(400);
+    // A pricing run replaces every old threshold with the exact required list.
+    const tiers = removeBusinessPrice ? [] : requestedTiers;
+
+    // Helper to get actual valid threshold row count
+    function getActualThresholdCount() {
+      const fields = thresholdInputs(document);
+      const cleanPrices = fields.prices.filter((input) => input !== businessPrice && input !== standardPrice);
+      return Math.min(fields.quantities.length, cleanPrices.length);
+    }
+
+    if (!preserveExistingDiscounts) {
+      // 1. If we have MORE rows than needed (e.g. 5 existing rows, but we only need 3),
+      // delete the extra rows so none remain empty!
+      for (let deleteLoop = 0; deleteLoop < 12; deleteLoop += 1) {
+        const currentCount = getActualThresholdCount();
+        if (currentCount <= tiers.length) break;
+        const deleteButtons = findThresholdDeleteButtons(panel);
+        if (!deleteButtons.length) break;
+        // Click the last delete button
+        const targetDeleteBtn = deleteButtons[deleteButtons.length - 1];
+        clickControl(targetDeleteBtn);
+        await sleep(450);
+        const afterCount = getActualThresholdCount();
+        if (afterCount >= currentCount) {
+          // If delete didn't change count, break to avoid infinite loop
+          break;
+        }
+      }
+
+      // 2. If we have FEWER rows than needed (e.g. 1 existing row, but we need 3),
+      // click Add more thresholds ONLY as many times as needed!
+      for (let addLoop = 0; addLoop < 12; addLoop += 1) {
+        const currentCount = getActualThresholdCount();
+        if (currentCount >= tiers.length) break;
+        const addBtn = addThresholdAction(document);
+        if (!addBtn) {
+          return failed(`Add more thresholds control not found (have ${currentCount}, need ${tiers.length})`, priceBefore);
+        }
+        clickControl(addBtn);
+        const updated = await waitForThresholdCount(currentCount + 1, 4000);
+        if (!updated) {
+          return failed(`Threshold row ${currentCount + 1} did not appear after clicking Add more thresholds`, priceBefore);
+        }
+        await sleep(500);
       }
     }
 
-    // A pricing run replaces every old threshold with the exact required
-    // list. Mega-owned tiers are included in job.tiers at their existing
-    // quantity and price, so they are deleted and recreated identically.
-    const tiers = removeBusinessPrice ? [] : requestedTiers;
+    // 3. Now fill each tier at its exact index (0 ... tiers.length - 1)
     for (let index = 0; index < tiers.length; index += 1) {
       const tier = tiers[index];
       if (!(Number.isInteger(tier.qty) && tier.qty > 1 && tier.price > 0)) {
         return failed(`Invalid quantity tier at position ${index + 1}`, priceBefore);
-      }
-      if (index === 0) {
-        const existingQtyInputs = thresholdInputs(document).quantities;
-        if (!existingQtyInputs.length) {
-          const add = addThresholdAction(document);
-          if (!add) return failed("Add Tier button not found for first discount", priceBefore);
-          add.click();
-          if (!await waitForThresholdCount(1)) {
-            return failed("First threshold row did not appear after clicking Add more thresholds", priceBefore);
-          }
-        }
-      } else {
-        const add = addThresholdAction(document);
-        if (!add) return failed(`Add more thresholds control not found for tier ${index + 1}`, priceBefore);
-        add.click();
-        if (!await waitForThresholdCount(index + 1)) {
-          return failed(
-            `Threshold row ${index + 1} did not appear after clicking Add more thresholds`,
-            priceBefore,
-          );
-        }
-        // Amazon mounts the new KAT inputs before their React validation
-        // handlers have completely initialized.
-        await sleep(500);
       }
 
       let {quantities: qtyInputs, prices: priceInputs} = thresholdInputs(document);
