@@ -176,7 +176,13 @@ def parse_args():
         dest="price_sheet_tab",
         type=str,
         default=None,
-        help="Worksheet tab name for the secondary SPR price sheet",
+        help="Worksheet tab name for the secondary Source price sheet",
+    )
+    parser.add_argument(
+        "--loop",
+        dest="loop",
+        action="store_true",
+        help="Continuously recheck products from start row to limit in a loop until stopped",
     )
     return parser.parse_args()
 
@@ -913,8 +919,34 @@ def main():
         updater = SellerCentralUpdater(dry_run=(dry_run or args.sheet_only))
 
     # 4. Processing Loop
+    loop_cycle = 0
     try:
-        for idx, row in enumerate(worklist):
+        while True:
+            loop_cycle += 1
+            if loop_cycle > 1:
+                logger.info(
+                    "=== [Loop Mode] Completed commanded products. Restarting immediately from row %d (Total %d products) ===",
+                    start_row,
+                    len(worklist),
+                )
+                try:
+                    worklist = sheets_client.get_worklist(
+                        limit=args.limit,
+                        start_row=start_row,
+                        skip_stock_statuses=not (
+                            args.spr_sync
+                            or args.seller_only
+                            or (settings.SOURCE_STOCK_ENABLED and not args.seller_only and not args.buybox_discounts_only)
+                        ),
+                    )
+                    if not worklist:
+                        logger.info("[Loop Mode] No rows returned from Google Sheet. Ending loop.")
+                        break
+                except Exception as sheet_refresh_exc:
+                    logger.error("[Loop Mode] Failed to refresh worklist for cycle #%d: %s", loop_cycle, sheet_refresh_exc)
+                    break
+
+            for idx, row in enumerate(worklist):
             row_idx = row["row_idx"]
             asin = row["asin"]
             multiplier = row["multiplier"]
@@ -1929,6 +1961,9 @@ def main():
                     save_checkpoint(RUN_ID, row_idx)
                 except Exception:
                     pass
+
+            if not args.loop:
+                break
 
     except KeyboardInterrupt:
         logger.warning("Interrupted by user. Cleaning up session...")
