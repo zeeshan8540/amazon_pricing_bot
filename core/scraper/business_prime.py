@@ -3,7 +3,7 @@ import time
 import logging
 import re
 from datetime import datetime
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
 from selenium import webdriver
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
@@ -14,25 +14,341 @@ from typing import Dict, Any, List
 
 logger = logging.getLogger("bot.scraper")
 
+
 def clean_seller_name(val: str) -> str:
     """Cleans seller name by removing parenthetical ratings, sold by prefixes, and extra whitespace."""
     if not val:
         return "Amazon"
-    val = " ".join(val.split()).strip()
-    val_lower = val.lower()
-    if "sold by" in val_lower:
-        idx = val_lower.find("sold by")
-        val = val[idx + 7:].strip()
-    if "(" in val:
-        val = val.split("(")[0].strip()
-    if val.endswith("."):
-        val = val[:-1].strip()
-    return " ".join(val.split()).strip()
+    text = re.sub(r"\s+", " ", str(val)).strip()
+    text = re.sub(r"^Sold by\s+", "", text, flags=re.I)
+    text = re.sub(r"^Ships from and sold by\s+", "", text, flags=re.I)
+    text = re.sub(r"\s+and Fulfilled by Amazon.*$", "", text, flags=re.I)
+    text = re.sub(r"\s+Seller Credentials:.*$", "", text, flags=re.I)
+    if "(" in text:
+        text = text.split("(")[0].strip()
+    return text.strip().rstrip(".")
+
+
+def money_to_float(value: str):
+    if not value:
+        return None
+    match = re.search(r"([0-9][0-9,]*(?:\.[0-9]{2})?)", str(value))
+    return float(match.group(1).replace(",", "")) if match else None
+
+
+def is_captcha_or_block(page_text: str) -> bool:
+    text = (page_text or "").lower()
+    checks = [
+        "enter the characters you see below",
+        "sorry, we just need to make sure you're not a robot",
+        "type the characters",
+        "captcha",
+        "robot check",
+        "automated access",
+    ]
+    return any(item in text for item in checks)
+
+
+BUYBOX_QUANTITY_HELPERS = r"""
+() => {
+  const norm = (value) => (value || '').replace(/\s+/g, ' ').trim();
+
+  const rectFor = (el) => {
+    let current = el;
+    for (let i = 0; current && i < 5; i += 1) {
+      const rect = current.getBoundingClientRect();
+      if (rect.width > 0 || rect.height > 0) {
+        return rect;
+      }
+      current = current.parentElement;
+    }
+    return el.getBoundingClientRect();
+  };
+
+  const visibleEnough = (el) => {
+    if (!el) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden') return false;
+    const rect = rectFor(el);
+    return rect.width > 0 || rect.height > 0;
+  };
+
+  const addButton = () => (
+    document.querySelector('#add-to-cart-button') ||
+    document.querySelector('#add-to-cart-button-ubb') ||
+    document.querySelector('input[name="submit.add-to-cart"]') ||
+    document.querySelector('[data-action="add-to-cart"]')
+  );
+
+  const overlapX = (a, b) => Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left));
+
+  const optionForQty = (select, qty) => {
+    if (!select) return null;
+    const target = String(qty);
+    return Array.from(select.options || []).find((opt) => {
+      const text = norm(opt.textContent);
+      return !opt.disabled && (opt.value === target || text === target);
+    }) || null;
+  };
+
+  const selectedQty = (select) => {
+    if (!select) return null;
+    const raw = norm(
+      (select.selectedOptions && select.selectedOptions[0] && select.selectedOptions[0].textContent) ||
+      select.value ||
+      ''
+    );
+    const match = raw.match(/^\s*(\d+)\s*$/);
+    return match ? Number(match[1]) : null;
+  };
+
+  const scoreSelect = (select, qty) => {
+    let score = 0;
+    if (qty && optionForQty(select, qty)) score += 400;
+    if (select.id === 'quantity') score += 80;
+    if ((select.getAttribute('name') || '').toLowerCase() === 'quantity') score += 80;
+
+    const root = select.closest('#desktop_buybox, #buybox, #rightCol, #newAccordionRow');
+    if (root) score += 500;
+
+    const add = addButton();
+    if (add) {
+      const addRect = rectFor(add);
+      const rect = rectFor(select);
+      const verticalDistance = Math.abs(((rect.top + rect.bottom) / 2) - addRect.top);
+      score += Math.max(0, 350 - verticalDistance);
+      if (rect.top < addRect.top && rect.bottom > addRect.top - 240) score += 260;
+      if (overlapX(rect, addRect) > 20) score += 180;
+    }
+
+    const containerText = norm(
+      (select.closest('.a-row, .a-section, .a-spacing-base, .a-box, div') || select).innerText ||
+      (select.closest('.a-row, .a-section, .a-spacing-base, .a-box, div') || select).textContent ||
+      ''
+    );
+    if (/\b(?:quantity|qty)\b/i.test(containerText) && !/\btotal\s+qty\b/i.test(containerText)) {
+      score += 80;
+    }
+    if (/\btotal\s+qty\b/i.test(containerText) && !/\bquantity\s*:/i.test(containerText)) {
+      score -= 250;
+    }
+    if (!visibleEnough(select)) score -= 20;
+    return score;
+  };
+
+  const quantitySelects = () => {
+    const selectors = [
+      'select#quantity',
+      'select[name="quantity"]',
+      'select[aria-label*="quantity" i]',
+      'select[id*="quantity" i]',
+      'select[name*="quantity" i]'
+    ];
+    return Array.from(document.querySelectorAll(selectors.join(',')))
+      .filter((select, index, all) => all.indexOf(select) === index)
+      .filter((select) => (select.options || []).length > 0);
+  };
+
+  const pickSelect = (qty) => {
+    const candidates = quantitySelects()
+      .map((select) => ({ select, score: scoreSelect(select, qty) }))
+      .filter((item) => !qty || optionForQty(item.select, qty));
+    if (!candidates.length) return null;
+    candidates.sort((a, b) => b.score - a.score);
+    return candidates[0].select;
+  };
+
+  const describeSelect = (select) => {
+    if (!select) return '';
+    const rect = rectFor(select);
+    return norm([
+      select.id ? `id=${select.id}` : '',
+      select.name ? `name=${select.name}` : '',
+      `selected=${selectedQty(select) || ''}`,
+      `x=${Math.round(rect.left)}`,
+      `y=${Math.round(rect.top)}`
+    ].filter(Boolean).join(' '));
+  };
+
+  const optionsText = (select) => (
+    Array.from((select && select.options) || [])
+      .map((opt) => norm(opt.textContent || opt.value || ''))
+      .filter(Boolean)
+  );
+
+  const visibleQuantityTextInput = () => {
+    const add = addButton();
+    const addRect = add ? rectFor(add) : null;
+    const candidates = Array.from(document.querySelectorAll(
+      'input.quantity-text-input-with-label, input[id*="quantityTextInput"], input[aria-label*="quantity" i]'
+    ))
+      .filter(visibleEnough)
+      .map((input) => {
+        const rect = rectFor(input);
+        let score = 0;
+        const container = input.closest('.quantity-picker, .quantity-input-box-container, #quantityRelocate_feature_div, #desktop_qualifiedBuyBox, #desktop_buybox, #buybox, #rightCol');
+        if (container) score += 400;
+        if ((input.id || '').includes('quantityTextInput')) score += 250;
+        if ((input.className || '').includes('quantity-text-input')) score += 250;
+        if (addRect) {
+          const isAboveAddButton = rect.bottom <= addRect.top + 20;
+          const closeToAddButton = rect.top >= addRect.top - 260;
+          const horizontallyRelated = overlapX(rect, addRect) > 20 || rect.left <= addRect.right;
+          if (isAboveAddButton) score += 260;
+          if (closeToAddButton) score += 220;
+          if (horizontallyRelated) score += 160;
+          score -= Math.abs(rect.bottom - addRect.top);
+        }
+        return { input, score };
+      });
+    candidates.sort((a, b) => b.score - a.score);
+    return candidates.length ? candidates[0].input : null;
+  };
+
+  const visibleBuyBoxQty = () => {
+    const input = visibleQuantityTextInput();
+    if (input) {
+      const match = String(input.value || '').match(/\d+/);
+      if (match) {
+        return { qty: Number(match[0]), text: `Quantity: ${match[0]}`, source: 'text-input' };
+      }
+    }
+
+    const add = addButton();
+    const addRect = add ? rectFor(add) : null;
+    const nodes = Array.from(document.querySelectorAll('span, div, button, label, a'))
+      .filter(visibleEnough)
+      .map((el) => {
+        const text = norm(el.innerText || el.textContent || '');
+        return { el, text, rect: rectFor(el) };
+      })
+      .filter((item) => item.text && item.text.length <= 80)
+      .filter((item) => !/\btotal\s+qty\b/i.test(item.text))
+      .map((item) => {
+        const match = item.text.match(/\b(?:quantity|qty)\s*:\s*(\d+)\b/i);
+        return match ? { ...item, qty: Number(match[1]) } : null;
+      })
+      .filter(Boolean);
+
+    const nearby = nodes.filter((item) => {
+      if (!addRect) return true;
+      const isAboveAddButton = item.rect.bottom <= addRect.top + 12;
+      const closeToAddButton = item.rect.top >= addRect.top - 180;
+      const horizontallyRelated = overlapX(item.rect, addRect) > 20 || item.rect.left <= addRect.right;
+      return isAboveAddButton && closeToAddButton && horizontallyRelated;
+    });
+    const usable = nearby.length ? nearby : nodes;
+    usable.sort((a, b) => {
+      if (!addRect) return a.text.length - b.text.length;
+      return Math.abs(a.rect.bottom - addRect.top) - Math.abs(b.rect.bottom - addRect.top);
+    });
+    const picked = usable[0];
+    return picked ? { qty: picked.qty, text: picked.text } : { qty: null, text: '' };
+  };
+
+  const clickableForQuantityText = (el) => {
+    let current = el;
+    for (let i = 0; current && i < 7; i += 1) {
+      const button = current.matches && current.matches('button, a, [role="button"], .a-button, .a-button-dropdown')
+        ? current
+        : current.querySelector && current.querySelector('button, a, [role="button"], .a-button, .a-button-dropdown');
+      if (button && visibleEnough(button)) {
+        return button;
+      }
+      if (current.matches && current.matches('.a-dropdown-container, [data-action], [aria-haspopup="listbox"], [aria-haspopup="menu"]')) {
+        return current;
+      }
+      current = current.parentElement;
+    }
+    return el;
+  };
+
+  const visibleBuyBoxQtyTrigger = () => {
+    const add = addButton();
+    const addRect = add ? rectFor(add) : null;
+    const nodes = Array.from(document.querySelectorAll('span, div, button, label, a'))
+      .filter(visibleEnough)
+      .map((el) => {
+        const text = norm(el.innerText || el.textContent || '');
+        return { el, text, rect: rectFor(el) };
+      })
+      .filter((item) => /\b(?:quantity|qty)\s*:\s*\d+\b/i.test(item.text))
+      .filter((item) => !/\btotal\s+qty\b/i.test(item.text));
+
+    const scored = nodes.map((item) => {
+      let score = 0;
+      if (addRect) {
+        const isAboveAddButton = item.rect.bottom <= addRect.top + 16;
+        const closeToAddButton = item.rect.top >= addRect.top - 220;
+        const horizontallyRelated = overlapX(item.rect, addRect) > 20 || item.rect.left <= addRect.right;
+        if (isAboveAddButton) score += 300;
+        if (closeToAddButton) score += 250;
+        if (horizontallyRelated) score += 180;
+        score -= Math.abs(item.rect.bottom - addRect.top);
+      }
+      score -= item.text.length;
+      return { ...item, score };
+    });
+
+    scored.sort((a, b) => b.score - a.score);
+    const picked = scored[0];
+    return picked ? clickableForQuantityText(picked.el) : null;
+  };
+
+  const visibleQuantityOption = (qty) => {
+    const target = String(qty);
+    const roots = Array.from(document.querySelectorAll('.a-popover, [role="listbox"], [role="menu"], ul, ol, div'))
+      .filter(visibleEnough)
+      .filter((root) => {
+        const text = norm(root.innerText || root.textContent || '');
+        return text.split(' ').length <= 80 && new RegExp(`(^|\\s)${target}(\\s|$)`).test(text);
+      });
+    const searchRoots = roots.length ? roots : [document.body];
+    const candidates = [];
+
+    for (const root of searchRoots) {
+      const nodes = Array.from(root.querySelectorAll('a.a-dropdown-link, li.a-dropdown-item a, [role="option"], [role="menuitem"], button, a, li, span'))
+        .filter(visibleEnough)
+        .map((el) => ({ el, text: norm(el.innerText || el.textContent || ''), rect: rectFor(el), root }))
+        .filter((item) => item.text === target || item.text === `Qty: ${target}` || item.text === `Quantity: ${target}`);
+      for (const item of nodes) {
+        let score = 0;
+        if (item.el.matches && item.el.matches('a.a-dropdown-link, li.a-dropdown-item a, [role="option"], [role="menuitem"], button, a')) score += 300;
+        if (item.root.classList && item.root.classList.contains('a-popover')) score += 300;
+        score -= item.text.length;
+        candidates.push({ ...item, score });
+      }
+    }
+
+    candidates.sort((a, b) => b.score - a.score);
+    return candidates.length ? candidates[0].el : null;
+  };
+
+  window.__discountLadderQtyHelpers = {
+    optionForQty,
+    optionsText,
+    pickSelect,
+    selectedQty,
+    describeSelect,
+    visibleBuyBoxQty,
+    visibleQuantityTextInput,
+    visibleBuyBoxQtyTrigger,
+    visibleQuantityOption
+  };
+}
+"""
+
 
 class BusinessPrimeScraper:
     def __init__(self, driver: webdriver.Chrome):
         self.driver = driver
         self.base_url = "https://www.amazon.com"
+
+    def ensure_helpers(self):
+        try:
+            self.driver.execute_script(f"({BUYBOX_QUANTITY_HELPERS})();")
+        except Exception as e:
+            logger.debug("Failed injecting buybox quantity helpers: %s", e)
 
     def navigate_to_asin(self, asin: str, link: str = "") -> bool:
         """Navigate to the Amazon detail page without adding currency parameters."""
@@ -40,7 +356,7 @@ class BusinessPrimeScraper:
         if not re.fullmatch(r"[A-Z0-9]{10}", asin):
             logger.error(f"Invalid ASIN format: {asin!r}")
             return False
-        url = link if link else f"{self.base_url}/dp/{asin}"
+        url = link if link else f"{self.base_url}/dp/{asin}?th=1"
         parsed = urlparse(url)
         hostname = (parsed.hostname or "").lower()
         if parsed.scheme not in ("http", "https") or not (
@@ -52,9 +368,10 @@ class BusinessPrimeScraper:
         logger.info(f"Navigating to detail URL: {url}")
         try:
             self.driver.get(url)
-            WebDriverWait(self.driver, 10).until(
+            WebDriverWait(self.driver, 15).until(
                 EC.presence_of_element_located((By.TAG_NAME, "body"))
             )
+            self.ensure_helpers()
             return True
         except Exception as e:
             logger.error(f"Failed to navigate to {url}: {e}")
@@ -63,13 +380,12 @@ class BusinessPrimeScraper:
     def set_us_zip_code(self, zip_code: str = "77713") -> bool:
         """Sets the Amazon delivery location zip code to ensure US domestic pricing."""
         try:
-            # Check current location text
             try:
                 location_el = WebDriverWait(self.driver, 3).until(
                     EC.presence_of_element_located((By.ID, "glow-ingress-line2"))
                 )
                 location_text = location_el.text
-                if zip_code in location_text or "77713" in location_text:
+                if zip_code in location_text or "77713" in location_text or "Beaumont" in location_text:
                     logger.info(f"Amazon delivery location is already correct: {location_text}")
                     return True
             except Exception:
@@ -77,34 +393,47 @@ class BusinessPrimeScraper:
 
             logger.info(f"Amazon location currently '{location_text}'. Updating location to US Zip Code {zip_code}...")
             
-            # Click the location picker
-            picker = WebDriverWait(self.driver, 5).until(
-                EC.element_to_be_clickable((By.ID, "nav-global-location-slot"))
-            )
-            picker.click()
-            time.sleep(1.5)
+            picker_selectors = [
+                "#nav-global-location-popover-link",
+                "#nav-global-location-slot",
+                "#glow-ingress-block",
+                "#contextualIngressPtLabel_deliveryShortLine",
+                "[data-csa-c-slot-id='nav-global-location-slot']",
+            ]
+            picker = None
+            for sel in picker_selectors:
+                try:
+                    el = self.driver.find_element(By.CSS_SELECTOR, sel)
+                    if el.is_displayed():
+                        picker = el
+                        break
+                except Exception:
+                    continue
             
-            # Enter zip code in popover
+            if picker:
+                picker.click()
+                time.sleep(1.5)
+            
             zip_input = WebDriverWait(self.driver, 5).until(
                 EC.element_to_be_clickable((By.ID, "GLUXZipUpdateInput"))
             )
             zip_input.clear()
             zip_input.send_keys(zip_code)
             
-            # Click Apply
             apply_btn = WebDriverWait(self.driver, 5).until(
                 EC.element_to_be_clickable((By.ID, "GLUXZipUpdate"))
             )
             apply_btn.click()
             time.sleep(2.0)
             
-            # Refresh page to apply location change
             self.driver.refresh()
             time.sleep(2.0)
             
-            # Verify update
-            location_text = self.driver.find_element(By.ID, "glow-ingress-line2").text
-            logger.info(f"Successfully updated Amazon location: {location_text}")
+            try:
+                location_text = self.driver.find_element(By.ID, "glow-ingress-line2").text
+                logger.info(f"Successfully updated Amazon location: {location_text}")
+            except Exception:
+                pass
             return True
         except Exception as e:
             logger.warning(f"Could not automatically set US zip code: {e}")
@@ -115,10 +444,13 @@ class BusinessPrimeScraper:
         Checks if the page is currently showing a captcha, login page, or error.
         Returns 'OK', 'CAPTCHA', 'LOGIN', or 'ERROR'.
         """
-        title = self.driver.title.lower()
-        body_text = self.driver.find_element(By.TAG_NAME, "body").text.lower()
+        title = (self.driver.title or "").lower()
+        try:
+            body_text = self.driver.find_element(By.TAG_NAME, "body").text.lower()
+        except Exception:
+            body_text = ""
 
-        if "captcha" in title or "robot check" in title or "type the characters" in body_text:
+        if is_captcha_or_block(body_text) or "captcha" in title or "robot check" in title:
             logger.warning("Amazon CAPTCHA detected!")
             return "CAPTCHA"
 
@@ -132,51 +464,155 @@ class BusinessPrimeScraper:
 
         return "OK"
 
-    def get_active_price(self, price_selectors) -> float:
-        """Scrapes the active price from the buy box."""
-        for by, selector in price_selectors:
-            try:
-                elements = self.driver.find_elements(by, selector)
-                for el in elements:
-                    val = clean_price(el.get_attribute("textContent"))
-                    if val > 0:
-                        return val
-            except Exception:
-                continue
-        return 0.0
+    def extract_offer_data(self) -> Dict[str, Any]:
+        """Extracts offer price, seller, and selected quantity from active buybox."""
+        self.ensure_helpers()
+        data = self.driver.execute_script(
+            """
+            return (() => {
+              const text = (sel) => {
+                const el = document.querySelector(sel);
+                return el ? (el.textContent || '').replace(/\\s+/g, ' ').trim() : null;
+              };
+              const priceRaw =
+                text('#corePrice_feature_div .a-price .a-offscreen') ||
+                text('#corePriceDisplay_desktop_feature_div .a-price .a-offscreen') ||
+                text('.priceToPay .a-offscreen') ||
+                text('.apex-pricetopay-value .a-offscreen') ||
+                text('#price_inside_buybox') ||
+                text('#newBuyBoxPrice') ||
+                text('.a-price .a-offscreen') ||
+                text('.a-color-price');
+              const merchant =
+                text('#merchant-info') ||
+                text('[offer-display-feature-name="desktop-merchant-info"]') ||
+                text('#tabular-buybox');
+              const directSeller = text('#sellerProfileTriggerId');
+              const quantityInput = document.querySelector('input.quantity-text-input-with-label, input[id*="quantityTextInput"], input[aria-label*="quantity" i]');
+              const selectedQty = quantityInput ? quantityInput.value : (text('#quantity option:checked') || text('#quantity'));
+              return {
+                priceRaw,
+                merchant,
+                directSeller,
+                selectedQty
+              };
+            })();
+            """
+        )
+        if not data:
+            return {"price": 0.0, "seller": "Amazon"}
 
-    def get_seller_name(self) -> str:
-        """Extracts the seller name from the active buy box."""
-        seller_selectors = [
-            (By.CSS_SELECTOR, "#merchant-info a"),
-            (By.CSS_SELECTOR, "a[href*='/sp?seller=']"),
-            (By.CSS_SELECTOR, "a[id*='sellerProfileTriggerId']"),
-            (By.ID, "merchant-info"),
-            (By.CSS_SELECTOR, "#tabular-buybox .tabular-buybox-text[data-behavior='delivery-options-merchant-name']"),
-            (By.CSS_SELECTOR, "#tabular-buybox-container .tabular-buybox-text"),
-            (By.CSS_SELECTOR, "#sellerProfileTriggerId")
-        ]
-        for by, selector in seller_selectors:
-            try:
-                el = self.driver.find_element(by, selector)
-                text = " ".join(el.get_attribute("textContent").split()).strip()
-                if text:
-                    return clean_seller_name(text)
-            except Exception:
-                continue
-        return "Amazon"
+        price_raw = str(data.get("priceRaw") or "")
+        price_val = clean_price(price_raw)
+        if price_val <= 0:
+            price_val = money_to_float(price_raw) or 0.0
+
+        seller = data.get("directSeller") or ""
+        merchant = data.get("merchant") or ""
+        if not seller and merchant:
+            match = re.search(
+                r"Sold by\s+(.+?)\s+(?:and\s+)?(?:Fulfilled by|Ships from|$)",
+                merchant,
+                flags=re.I,
+            )
+            seller = match.group(1) if match else merchant
+
+        return {
+            "price": price_val,
+            "seller": clean_seller_name(seller),
+            "selected_qty": data.get("selectedQty")
+        }
+
+    def change_quantity(self, qty: int) -> bool:
+        """Changes the quantity in the Buy Box using text input, popover dropdown, or select element."""
+        self.ensure_helpers()
+        # Strategy 1: Direct text input typing
+        try:
+            typed = self.driver.execute_script(
+                """
+                const qty = arguments[0];
+                const input = window.__discountLadderQtyHelpers ? window.__discountLadderQtyHelpers.visibleQuantityTextInput() : null;
+                if (!input) return false;
+                input.value = String(qty);
+                input.setAttribute('value', String(qty));
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+                input.dispatchEvent(new Event('change', { bubbles: true }));
+                const hidden = document.querySelector('input[name="items[0.base][quantity]"]');
+                if (hidden) {
+                  hidden.value = String(qty);
+                  hidden.setAttribute('value', String(qty));
+                  hidden.dispatchEvent(new Event('input', { bubbles: true }));
+                  hidden.dispatchEvent(new Event('change', { bubbles: true }));
+                }
+                return true;
+                """,
+                qty
+            )
+            if typed:
+                time.sleep(2.0)
+                return True
+        except Exception:
+            pass
+
+        # Strategy 2: Popup dropdown selection
+        try:
+            clicked_trigger = self.driver.execute_script(
+                """
+                const trigger = window.__discountLadderQtyHelpers ? window.__discountLadderQtyHelpers.visibleBuyBoxQtyTrigger() : null;
+                if (trigger) {
+                  trigger.click();
+                  return true;
+                }
+                return false;
+                """
+            )
+            if clicked_trigger:
+                time.sleep(0.5)
+                clicked_option = self.driver.execute_script(
+                    """
+                    const opt = window.__discountLadderQtyHelpers ? window.__discountLadderQtyHelpers.visibleQuantityOption(arguments[0]) : null;
+                    if (opt) {
+                      opt.click();
+                      return true;
+                    }
+                    return false;
+                    """,
+                    qty
+                )
+                if clicked_option:
+                    time.sleep(2.0)
+                    return True
+        except Exception:
+            pass
+
+        # Strategy 3: Select dropdown fallback
+        try:
+            selected = self.driver.execute_script(
+                """
+                const qty = arguments[0];
+                const select = window.__discountLadderQtyHelpers ? window.__discountLadderQtyHelpers.pickSelect(qty) : document.querySelector('#quantity');
+                if (!select) return false;
+                const opt = window.__discountLadderQtyHelpers ? window.__discountLadderQtyHelpers.optionForQty(select, qty) : null;
+                const val = opt ? opt.value : String(qty);
+                select.value = val;
+                select.dispatchEvent(new Event('input', { bubbles: true }));
+                select.dispatchEvent(new Event('change', { bubbles: true }));
+                return true;
+                """,
+                qty
+            )
+            if selected:
+                time.sleep(2.0)
+                return True
+        except Exception:
+            pass
+
+        return False
 
     def open_direct_offers_panel(self, asin: str) -> bool:
         """Open Amazon's AOD side panel when the detail page has no offer link."""
-        aod_url = (
-            f"{self.base_url}/dp/{asin}/ref=olp-opf-redir?"
-            "aod=1&th=1"
-        )
-        logger.info(
-            "No usable buying-options/free-shipping control was found. "
-            "Opening the direct offers-panel URL: %s",
-            aod_url,
-        )
+        aod_url = f"{self.base_url}/dp/{asin}/ref=olp-opf-redir?aod=1&th=1"
+        logger.info("Opening the direct offers-panel URL: %s", aod_url)
         try:
             self.driver.get(aod_url)
             WebDriverWait(self.driver, 12).until(
@@ -188,7 +624,7 @@ class BusinessPrimeScraper:
                 EC.visibility_of_element_located((By.ID, "aod-offer-list"))
             )
             if panel.is_displayed():
-                logger.info("Offers side panel opened through the direct AOD URL.")
+                logger.info("Offers side panel opened through direct AOD URL.")
                 return True
         except Exception as error:
             logger.warning("Direct offers-panel URL did not open the AOD panel: %s", error)
@@ -199,6 +635,7 @@ class BusinessPrimeScraper:
     ) -> Dict[str, Any]:
         """
         Scrapes detail price, quantity discount ranges, and seller names.
+        Respects dynamic max_quantity calculated from product package weight.
         """
         max_quantity = max(1, min(30, int(max_quantity)))
         result = {
@@ -216,18 +653,9 @@ class BusinessPrimeScraper:
             result["error_msg"] = "Navigation failed"
             return result
 
-        # Anti-bot delay
         time.sleep(1.5)
+        self.set_us_zip_code("77713")
 
-        # Automatically adjust delivery location to US Zip Code 77713
-        if not self.set_us_zip_code("77713"):
-            result["error_msg"] = "Could not verify the required delivery location (77713)"
-            result["screenshot_path"] = self.capture_error_screenshot(
-                asin, "location_error"
-            )
-            return result
-
-        # Check status
         status = self.check_auth_or_captcha()
         if status != "OK":
             result["status"] = status
@@ -236,391 +664,187 @@ class BusinessPrimeScraper:
             return result
 
         try:
-            price_selectors = [
-                (By.CSS_SELECTOR, "#price_inside_buybox"),
-                (By.CSS_SELECTOR, "#newBuyBoxPrice"),
-                (By.CSS_SELECTOR, "#corePrice_desktop .a-price .a-offscreen"),
-                (By.CSS_SELECTOR, "#corePrice_feature_div .a-price .a-offscreen"),
-                (By.CSS_SELECTOR, "#apex_desktop .a-price .a-offscreen"),
-                (By.CSS_SELECTOR, ".a-price .a-offscreen"),
-                (By.CSS_SELECTOR, ".a-color-price")
-            ]
-
-            # 1. Check if we need to open the "See All Buying Options" or "Other Sellers" side panel
+            # 1. Check if side panel (AOD) is present or needed
             side_panel_selectors = [
                 "a[href*='buyingOptions']",
                 "#buybox-seeAllBuyingOffer",
                 "#buybox-seeAllBuyingOffer-announce",
-                "//*[contains(text(), 'See All Buying Options')]",
                 "#olpLinkWidget_feature_div a",
                 "a[href*='olp']",
-                "//*[contains(text(), 'other sellers on Amazon')]",
-                "//*[contains(text(), 'New (') and contains(text(), 'from')]"
             ]
-
             is_side_sheet = False
             for sel in side_panel_selectors:
                 try:
-                    if sel.startswith("//"):
-                        el = self.driver.find_element(By.XPATH, sel)
-                    else:
-                        el = self.driver.find_element(By.CSS_SELECTOR, sel)
+                    el = self.driver.find_element(By.CSS_SELECTOR, sel)
                     if el.is_displayed():
                         logger.info(f"Opening offers side panel via: {sel}")
                         self.driver.execute_script("arguments[0].scrollIntoView(true);", el)
-                        time.sleep(1.0)
+                        time.sleep(0.5)
                         el.click()
-                        time.sleep(3.0) # Wait for slide transition
-                        
-                        # Verify if the side panel actually opened and is visible
-                        try:
-                            side_panel = self.driver.find_element(By.ID, "aod-offer-list")
-                            if side_panel.is_displayed():
-                                is_side_sheet = True
-                                logger.info("Offers side panel opened successfully.")
-                                break
-                        except Exception:
-                            logger.info("Clicked link but offers side panel did not open. Trying next selector.")
-                            continue
+                        time.sleep(2.5)
+                        side_panel = self.driver.find_element(By.ID, "aod-offer-list")
+                        if side_panel.is_displayed():
+                            is_side_sheet = True
+                            break
                 except Exception:
                     continue
 
-            # A single-seller product can show only the normal buy box, with
-            # no clickable Free Delivery/Buying Options control. Amazon still
-            # exposes its offers sheet through the ASIN-specific AOD URL.
-            if not is_side_sheet:
-                is_side_sheet = self.open_direct_offers_panel(asin)
-
-            # Quantities list to test
-            test_qtys = list(range(2, max_quantity + 1))
-
+            # 2. Extract Qty 1 base offer
             if is_side_sheet:
-                # ----------------------------------------------------
-                # SIDE PANEL (AOD) AUTOMATION
-                # ----------------------------------------------------
-                logger.info("Automating quantity check inside offers side panel...")
-                
-                # Fetch initial lowest offer at Qty 1
                 offers = self.driver.find_elements(By.CSS_SELECTOR, "#aod-pinned-offer, #aod-offer")
                 if not offers:
-                    logger.warning("No offers found in side panel.")
                     result["error_msg"] = "Empty side panel offers list"
                     return result
-                
-                # Scrape base price from first offer in side sheet
-                base_price = 0.0
                 first_offer = offers[0]
+                base_price = 0.0
                 for p_sel in [".a-price .a-offscreen", ".a-price", ".a-color-price"]:
                     try:
                         p_el = first_offer.find_element(By.CSS_SELECTOR, p_sel)
                         base_price = clean_price(p_el.get_attribute("textContent"))
                         if base_price > 0:
                             break
-                    except:
+                    except Exception:
                         continue
-
-                if base_price == 0.0:
-                    base_price = parse_base_price(self.driver.page_source)
-
-                if base_price == 0.0:
-                    result["error_msg"] = "Base price not found in side panel"
-                    return result
-
-                # Scrape base seller name
                 base_seller = "Amazon"
-                for s_sel in [
-                    "#aod-offer-soldBy a[href*='seller']",
-                    "#aod-offer-soldBy a",
-                    "a[href*='/sp?seller=']",
-                    "a[id*='sellerProfileTriggerId']",
-                    "#aod-offer-soldBy",
-                    "[id*='soldBy']",
-                ]:
+                for s_sel in ["#aod-offer-soldBy a", "#aod-offer-soldBy", "[id*='soldBy']"]:
                     try:
                         s_el = first_offer.find_element(By.CSS_SELECTOR, s_sel)
                         text = s_el.get_attribute("textContent").strip()
                         if text:
                             base_seller = clean_seller_name(text)
                             break
-                    except:
+                    except Exception:
                         continue
+            else:
+                base_data = self.extract_offer_data()
+                base_price = base_data.get("price", 0.0)
+                base_seller = base_data.get("seller", "Amazon")
 
-                result["price"] = base_price
-                result["status"] = "SUCCESS"
-                result["seller"] = base_seller
+            if base_price <= 0.0:
+                base_price = parse_base_price(self.driver.page_source)
 
-                current_tier = {
-                    "start_qty": 1,
-                    "end_qty": 1,
-                    "price": base_price,
-                    "seller": base_seller
-                }
-                all_ranges = [current_tier]
-                observations = [{
-                    "qty": 1, "price": base_price, "seller": base_seller
-                }]
+            if base_price <= 0.0:
+                result["error_msg"] = "Base price not found"
+                result["screenshot_path"] = self.capture_error_screenshot(asin, "no_price")
+                return result
 
-                # Loop through B2B test quantities in side panel
-                for qty in test_qtys:
-                    try:
-                        # Re-locate side sheet input element to avoid stale state
+            result["price"] = base_price
+            result["status"] = "SUCCESS"
+            result["seller"] = base_seller
+
+            current_tier = {
+                "start_qty": 1,
+                "end_qty": 1,
+                "price": base_price,
+                "seller": base_seller
+            }
+            all_ranges = [current_tier]
+            observations = [{
+                "qty": 1, "price": base_price, "seller": base_seller
+            }]
+
+            test_qtys = list(range(2, max_quantity + 1))
+            logger.info(f"Checking quantity discounts for ASIN {asin} through Qty {max_quantity}...")
+
+            for qty in test_qtys:
+                try:
+                    if is_side_sheet:
                         input_el = self.driver.find_element(By.ID, "aod-qty-selector")
-                        logger.info(f"Typing Qty {qty} into side panel input box...")
                         input_el.clear()
                         input_el.send_keys(Keys.CONTROL + "a")
                         input_el.send_keys(Keys.BACKSPACE)
                         input_el.send_keys(str(qty))
                         input_el.send_keys(Keys.ENTER)
-                        time.sleep(2.5) # Wait for panel content reload
-
-                        # Fetch re-rendered offers list
+                        time.sleep(2.0)
                         offers = self.driver.find_elements(By.CSS_SELECTOR, "#aod-pinned-offer, #aod-offer")
                         if offers:
-                            first_offer = offers[0]
-                            
-                            # Extract price
-                            price = 0.0
+                            fo = offers[0]
+                            p = 0.0
                             for p_sel in [".a-price .a-offscreen", ".a-price", ".a-color-price"]:
                                 try:
-                                    p_el = first_offer.find_element(By.CSS_SELECTOR, p_sel)
-                                    price = clean_price(p_el.get_attribute("textContent"))
-                                    if price > 0:
+                                    p_el = fo.find_element(By.CSS_SELECTOR, p_sel)
+                                    p = clean_price(p_el.get_attribute("textContent"))
+                                    if p > 0:
                                         break
-                                except:
+                                except Exception:
                                     continue
-                                    
-                            # Extract seller
-                            seller = "Amazon"
-                            for s_sel in [
-                                "#aod-offer-soldBy a[href*='seller']",
-                                "#aod-offer-soldBy a",
-                                "a[href*='/sp?seller=']",
-                                "a[id*='sellerProfileTriggerId']",
-                                "#aod-offer-soldBy",
-                                "[id*='soldBy']",
-                            ]:
+                            s = "Amazon"
+                            for s_sel in ["#aod-offer-soldBy a", "#aod-offer-soldBy", "[id*='soldBy']"]:
                                 try:
-                                    s_el = first_offer.find_element(By.CSS_SELECTOR, s_sel)
-                                    text = s_el.get_attribute("textContent").strip()
-                                    if text:
-                                        seller = clean_seller_name(text)
+                                    s_el = fo.find_element(By.CSS_SELECTOR, s_sel)
+                                    t = s_el.get_attribute("textContent").strip()
+                                    if t:
+                                        s = clean_seller_name(t)
                                         break
-                                except:
+                                except Exception:
                                     continue
+                            price, seller = p, s
+                        else:
+                            price, seller = 0.0, "Amazon"
+                    else:
+                        changed = self.change_quantity(qty)
+                        if not changed:
+                            # Fallback to navigating with qty query parameter
+                            qty_url = f"{self.base_url}/dp/{asin}?th=1&qty={qty}"
+                            self.driver.get(qty_url)
+                            time.sleep(1.8)
+                        
+                        offer_data = self.extract_offer_data()
+                        price = offer_data.get("price", 0.0)
+                        seller = offer_data.get("seller", "Amazon")
 
-                            if price > 0:
-                                observations.append({
-                                    "qty": qty, "price": price, "seller": seller
-                                })
-                                if price == current_tier["price"] and seller == current_tier["seller"]:
-                                    current_tier["end_qty"] = qty
-                                else:
-                                    current_tier = {
-                                        "start_qty": qty,
-                                        "end_qty": qty,
-                                        "price": price,
-                                        "seller": seller
-                                    }
-                                    all_ranges.append(current_tier)
-                                    logger.info(f"Price Change in Side Panel at Qty {qty}: ${price:.2f} by '{seller}'")
-                                    if len(all_ranges) - 1 >= 5:
-                                        logger.info(f"Reached 5 price changes in side panel at Qty {qty}; stopping quantity check early.")
-                                        break
-                    except Exception as loop_err:
-                        logger.warning(f"Error checking Qty {qty} in side panel: {loop_err}")
+                    if price > 0:
+                        observations.append({
+                            "qty": qty, "price": price, "seller": seller
+                        })
+                        if price == current_tier["price"] and seller == current_tier["seller"]:
+                            current_tier["end_qty"] = qty
+                        else:
+                            current_tier = {
+                                "start_qty": qty,
+                                "end_qty": qty,
+                                "price": price,
+                                "seller": seller
+                            }
+                            all_ranges.append(current_tier)
+                            logger.info(f"Price Change Detected at Qty {qty}: ${price:.2f} by '{seller}'")
+                            if len(all_ranges) - 1 >= 5:
+                                logger.info(f"Reached 5 price changes at Qty {qty}; stopping quantity check early.")
+                                break
+                except Exception as loop_err:
+                    logger.warning(f"Error checking Qty {qty}: {loop_err}")
 
-                # Restore side panel quantity to 1
-                try:
+            # Restore quantity to 1
+            try:
+                if is_side_sheet:
                     input_el = self.driver.find_element(By.ID, "aod-qty-selector")
                     input_el.clear()
                     input_el.send_keys(Keys.CONTROL + "a")
                     input_el.send_keys(Keys.BACKSPACE)
                     input_el.send_keys("1")
                     input_el.send_keys(Keys.ENTER)
-                    time.sleep(1.0)
-                except Exception:
-                    pass
+                else:
+                    self.change_quantity(1)
+            except Exception:
+                pass
 
-            else:
-                # ----------------------------------------------------
-                # STANDARD MAIN PAGE WIDGET AUTOMATION
-                # ----------------------------------------------------
-                logger.info("Automating quantity check on main page...")
-                base_price = self.get_active_price(price_selectors)
-                if base_price == 0.0:
-                    base_price = parse_base_price(self.driver.page_source)
-
-                if base_price == 0.0:
-                    logger.warning(f"Could not scrape base price for ASIN {asin}. Flagging for review.")
-                    result["error_msg"] = "Base price not found"
-                    result["screenshot_path"] = self.capture_error_screenshot(asin, "no_price")
-                    return result
-
-                base_seller = self.get_seller_name()
-                result["price"] = base_price
-                result["status"] = "SUCCESS"
-                result["seller"] = base_seller
-
-                # Check dropdown selector quantities
-                try:
-                    select_el = self.driver.find_element(By.ID, "quantity")
-                    select = Select(select_el)
-                    dropdown_values = [int(opt.get_attribute("value")) for opt in select.options if opt.get_attribute("value").isdigit()]
-                    if dropdown_values:
-                        test_qtys = [
-                            v for v in dropdown_values
-                            if v > 1 and v <= max_quantity
-                        ]
-                except Exception:
-                    pass
-
-                logger.info(f"Quantities to check: {test_qtys}")
-
-                current_tier = {
-                    "start_qty": 1,
-                    "end_qty": 1,
-                    "price": base_price,
-                    "seller": base_seller
-                }
-                all_ranges = [current_tier]
-                observations = [{
-                    "qty": 1, "price": base_price, "seller": base_seller
-                }]
-
-                input_selectors = [
-                    "input[id*='quantityTextInput']",
-                    "input.quantity-text-input-with-label",
-                    "input[name*='quantity']"
-                ]
-
-                for qty in test_qtys:
-                    # Re-locate in each loop
-                    input_el = None
-                    for sel in input_selectors:
-                        try:
-                            el = self.driver.find_element(By.CSS_SELECTOR, sel)
-                            if el.is_displayed():
-                                input_el = el
-                                break
-                        except Exception:
-                            continue
-
-                    # Fallback to hidden select using JS Dispatcher
-                    if not input_el:
-                        try:
-                            native_select = self.driver.find_element(By.ID, "quantity")
-                            if native_select:
-                                logger.info(f"Selecting Qty {qty} via native dropdown fallback...")
-                                self.driver.execute_script(
-                                    "arguments[0].value = arguments[1]; arguments[0].dispatchEvent(new Event('change'));",
-                                    native_select, str(qty)
-                                )
-                                time.sleep(2.5)
-                                price = self.get_active_price(price_selectors)
-                                seller = self.get_seller_name()
-                                if price > 0:
-                                    observations.append({
-                                        "qty": qty, "price": price, "seller": seller
-                                    })
-                                    if price == current_tier["price"] and seller == current_tier["seller"]:
-                                        current_tier["end_qty"] = qty
-                                    else:
-                                        current_tier = {
-                                            "start_qty": qty,
-                                            "end_qty": qty,
-                                            "price": price,
-                                            "seller": seller
-                                        }
-                                        all_ranges.append(current_tier)
-                                        logger.info(f"Price Change (Fallback): Qty {qty} = ${price:.2f} by '{seller}'")
-                                        if len(all_ranges) - 1 >= 5:
-                                            logger.info(f"Reached 5 price changes (Fallback) at Qty {qty}; stopping quantity check early.")
-                                            break
-                                continue
-                        except Exception:
-                            pass
-                        logger.warning("No quantity selector element found. Aborting loop.")
-                        break
-
-                    try:
-                        logger.info(f"Typing Qty {qty} into text input...")
-                        input_el.clear()
-                        input_el.send_keys(Keys.CONTROL + "a")
-                        input_el.send_keys(Keys.BACKSPACE)
-                        input_el.send_keys(str(qty))
-                        input_el.send_keys(Keys.ENTER)
-                        time.sleep(2.5)
-
-                        price = self.get_active_price(price_selectors)
-                        seller = self.get_seller_name()
-
-                        if price > 0:
-                            observations.append({
-                                "qty": qty, "price": price, "seller": seller
-                            })
-                            if price == current_tier["price"] and seller == current_tier["seller"]:
-                                current_tier["end_qty"] = qty
-                            else:
-                                current_tier = {
-                                    "start_qty": qty,
-                                    "end_qty": qty,
-                                    "price": price,
-                                    "seller": seller
-                                }
-                                all_ranges.append(current_tier)
-                                logger.info(f"Price Change Detected at Qty {qty}: ${price:.2f} by '{seller}'")
-                                if len(all_ranges) - 1 >= 5:
-                                    logger.info(f"Reached 5 price changes at Qty {qty}; stopping quantity check early.")
-                                    break
-                    except Exception as loop_err:
-                        logger.warning(f"Error checking Qty {qty}: {loop_err}")
-
-                # Restore input quantity to 1
-                try:
-                    input_el = None
-                    for sel in input_selectors:
-                        try:
-                            el = self.driver.find_element(By.CSS_SELECTOR, sel)
-                            if el.is_displayed():
-                                input_el = el
-                                break
-                        except Exception:
-                            continue
-                    if input_el:
-                        input_el.clear()
-                        input_el.send_keys(Keys.CONTROL + "a")
-                        input_el.send_keys(Keys.BACKSPACE)
-                        input_el.send_keys("1")
-                        input_el.send_keys(Keys.ENTER)
-                        time.sleep(1.0)
-                except Exception:
-                    pass
-
-            # ----------------------------------------------------
-            # COMMON B2B RANGE FORMATTING (AJ:BB)
-            # ----------------------------------------------------
+            # Build B2B tiers
             b2b_tiers = []
             for idx, r in enumerate(all_ranges):
                 if r["start_qty"] > 1:
-                    # Format range description
                     if r["start_qty"] == r["end_qty"]:
                         desc = f"QTY {r['start_qty']} | ${r['price']:.2f} | {r['seller']}"
                     else:
-                        if (
-                            idx == len(all_ranges) - 1
-                            and observations[-1]["qty"] == max_quantity
-                        ):
+                        if idx == len(all_ranges) - 1 and observations[-1]["qty"] == max_quantity:
                             desc = f"QTY {r['start_qty']}++ | ${r['price']:.2f} | {r['seller']}"
                         else:
                             desc = f"QTY {r['start_qty']}-{r['end_qty']} | ${r['price']:.2f} | {r['seller']}"
-                        
                     b2b_tiers.append({
                         "qty": r["start_qty"],
                         "price": r["price"],
                         "desc": desc
                     })
 
-            # Limit to exactly 5 B2B tiers
             result["b2b_tiers"] = b2b_tiers[:5]
             result["observations"] = observations
             result["scan_complete"] = bool(
