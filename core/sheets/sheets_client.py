@@ -309,3 +309,46 @@ class SheetsClient:
             logger.error(f"Failed to fetch secondary price map from spreadsheet {target_id}: {exc}")
             raise
 
+    def fetch_sheet_formulas(self, sample_row: int = 4) -> Dict[str, str]:
+        """
+        Reads raw formula strings directly from the active Google Sheet row using value_render_option="FORMULA".
+        Returns a dictionary mapping column keys to raw formula strings.
+        """
+        try:
+            row_to_check = max(2, sample_row)
+            logger.info(
+                "Fetching active formulas directly from Google Sheet (Row %s, value_render_option='FORMULA')...",
+                row_to_check,
+            )
+            raw_formulas = self.sheet.row_values(row_to_check, value_render_option="FORMULA")
+            formulas = {}
+
+            def _get_formula(col_idx: int) -> str:
+                idx = col_idx - 1
+                if idx < len(raw_formulas):
+                    val = str(raw_formulas[idx]).strip()
+                    if val.startswith("="):
+                        return val
+                return ""
+
+            formulas["N_base_price"] = _get_formula(14)
+            formulas["S_landed_cost"] = _get_formula(19)
+            formulas["U_base_roi"] = _get_formula(21)
+            formulas["AF_profit"] = _get_formula(32)
+            formulas["AG_margin"] = _get_formula(33)
+            formulas["AH_tier_roi"] = _get_formula(34)
+
+            logger.info(
+                "Direct Sheet Formulas read & cached: "
+                "Target Price (N): '%s' | Landed Cost (S): '%s' | Base ROI (U): '%s' | Tier ROI (AH): '%s'",
+                formulas.get("N_base_price") or "N/A",
+                formulas.get("S_landed_cost") or "N/A",
+                formulas.get("U_base_roi") or "N/A",
+                formulas.get("AH_tier_roi") or "N/A",
+            )
+            return formulas
+        except Exception as exc:
+            logger.warning("Could not read formula strings directly from Google Sheet: %s", exc)
+            return {}
+
+

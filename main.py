@@ -23,7 +23,11 @@ from core.inventory.restrictions import (
 from core.browser.seller_extension_bridge import SellerCentralExtensionBridgeSession
 from core.browser.seller_native_bridge import SellerCentralNativeBridgeSession
 from core.seller_central.extension_updater import SellerCentralExtensionUpdater
-from core.pricing.roi_calculator import calculate_pricing_metrics, calculate_quantity_tier_roi
+from core.pricing.roi_calculator import (
+    calculate_pricing_metrics,
+    calculate_quantity_tier_roi,
+    update_sheet_formulas,
+)
 from core.pricing.rules_engine import evaluate_pricing_decision
 from core.pricing.quantity_limits import business_quantity_limit
 from core.pricing.quantity_runs import (
@@ -148,6 +152,15 @@ def parse_args():
         help=(
             "Compare SPR item numbers against a secondary price sheet and reprice "
             "only products whose SPR price has increased"
+        ),
+    )
+    parser.add_argument(
+        "--buybox-discounts-only",
+        dest="buybox_discounts_only",
+        action="store_true",
+        help=(
+            "Check Amazon Business BuyBox on quantity 1 and quantity discounts "
+            "without opening or checking SPR source stock/price"
         ),
     )
     parser.add_argument(
@@ -669,11 +682,18 @@ def run_spr_sync(worklist, sheets_client, sheets_writer, dry_run=False):
 def main():
     args = parse_args()
     selected_modes = sum(
-        bool(value) for value in (args.seller_only, args.spr_sync, args.sheet_only, args.spr_price_sync)
+        bool(value) for value in (
+            args.seller_only,
+            args.spr_sync,
+            args.sheet_only,
+            args.spr_price_sync,
+            args.buybox_discounts_only,
+        )
     )
     if selected_modes > 1:
         logger.error(
-            "Use only one workflow mode: --seller-only, --spr-sync, --sheet-only, or --spr-price-sync."
+            "Use only one workflow mode: --seller-only, --spr-sync, --sheet-only, "
+            "--spr-price-sync, or --buybox-discounts-only."
         )
         return 2
     if args.sheet_only and args.dry_run:
@@ -692,11 +712,12 @@ def main():
     # disabled for this mode below.
     dry_run = False if args.sheet_only else (True if args.dry_run else settings.DRY_RUN)
     logger.info(
-        "Starting repricer bot run: %s (Dry-Run: %s, Sheet-Only: %s, SPR-Price-Sync: %s)",
+        "Starting repricer bot run: %s (Dry-Run: %s, Sheet-Only: %s, SPR-Price-Sync: %s, BuyBox-Discounts-Only: %s)",
         RUN_ID,
         dry_run,
         args.sheet_only,
         args.spr_price_sync,
+        args.buybox_discounts_only,
     )
 
     try:
@@ -724,6 +745,14 @@ def main():
         logger.critical(f"Failed to initialize Google Sheets client: {e}. Aborting run.")
         return 1
 
+    # Fetch active formulas directly from Google Sheet and cache them in memory for the run
+    try:
+        sheet_formulas = sheets_client.fetch_sheet_formulas(sample_row=start_row)
+        if sheet_formulas:
+            update_sheet_formulas(sheet_formulas)
+    except Exception as formula_exc:
+        logger.warning(f"Could not load dynamic formulas from sheet: {formula_exc}")
+
     secondary_price_map = {}
     if args.spr_price_sync:
         price_sheet_id = args.price_sheet_id or getattr(settings, "SECONDARY_PRICE_SHEET_ID", None) or os.getenv("SECONDARY_PRICE_SHEET_ID")
@@ -747,12 +776,12 @@ def main():
         worklist = sheets_client.get_worklist(
             limit=args.limit,
             start_row=start_row,
-            # Normal/SPR runs recheck these rows at SPR. Seller-only includes
-            # them so column I can explicitly drive a zero-inventory update.
+            # Normal/SPR runs recheck these rows at SPR. Seller-only and BuyBox-discounts-only
+            # skip SPR source checks.
             skip_stock_statuses=not (
                 args.spr_sync
                 or args.seller_only
-                or (settings.SOURCE_STOCK_ENABLED and not args.seller_only)
+                or (settings.SOURCE_STOCK_ENABLED and not args.seller_only and not args.buybox_discounts_only)
             ),
         )
         if not worklist:
@@ -782,13 +811,19 @@ def main():
             "results to Google Sheets; Seller Central will not be opened or updated."
         )
 
+    if args.buybox_discounts_only:
+        logger.info(
+            "BuyBox and Discounts Only mode: checking Amazon Business Prime BuyBox on quantity 1 "
+            "and discounts without opening or checking SPR source stock/price."
+        )
+
     # 2. Connect to Browser Sessions
     scraper_session = None
     source_session = None
     sc_session = None
     try:
         source_scraper = None
-        if settings.SOURCE_STOCK_ENABLED and not args.spr_price_sync:
+        if settings.SOURCE_STOCK_ENABLED and not args.spr_price_sync and not args.buybox_discounts_only:
             logger.info("Initializing SPR Stock Bridge extension...")
             source_session = ExtensionBridgeSession(
                 host=settings.SOURCE_EXTENSION_HOST,

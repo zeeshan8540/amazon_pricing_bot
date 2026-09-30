@@ -1,4 +1,4 @@
-import json
+﻿import json
 import logging
 import os
 import time
@@ -195,5 +195,6 @@ class SellerCentralNativeBridgeSession:
                     pass
         self.active_job_id = None
         logger.info("Seller Central native bridge stopped.")
+
 
 

@@ -4,6 +4,21 @@ from typing import Dict, Any
 
 logger = logging.getLogger("bot.roi_calculator")
 
+_CACHED_SHEET_FORMULAS: Dict[str, str] = {}
+
+def update_sheet_formulas(formulas: Dict[str, str]) -> None:
+    """
+    Updates the in-memory formula cache directly from Google Sheets.
+    The bot remembers these formulas until the current run completes.
+    """
+    global _CACHED_SHEET_FORMULAS
+    _CACHED_SHEET_FORMULAS = dict(formulas or {})
+    logger.info("Dynamic sheet formulas cached in memory for current run: %s", _CACHED_SHEET_FORMULAS)
+
+def get_cached_sheet_formulas() -> Dict[str, str]:
+    """Returns the cached Google Sheet formulas currently remembered in memory."""
+    return dict(_CACHED_SHEET_FORMULAS)
+
 def calculate_shipping_cost(weight_lbs: float, unit_cost: float) -> float:
     """Calculates shipping cost based on weight and unit cost tiers."""
     weight = max(0.0, float(weight_lbs or 0.0))
