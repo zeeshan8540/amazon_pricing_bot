@@ -28,6 +28,7 @@ from core.pricing.roi_calculator import (
     calculate_quantity_tier_roi,
     update_sheet_formulas,
 )
+from core.ai.hf_helper import HuggingFaceAIHelper
 from core.pricing.rules_engine import evaluate_pricing_decision
 from core.pricing.quantity_limits import business_quantity_limit
 from core.pricing.quantity_runs import (
@@ -750,6 +751,11 @@ def main():
         sheet_formulas = sheets_client.fetch_sheet_formulas(sample_row=start_row)
         if sheet_formulas:
             update_sheet_formulas(sheet_formulas)
+            if os.getenv("HUGGINGFACE_API_TOKEN"):
+                hf_helper = HuggingFaceAIHelper()
+                ai_parsed = hf_helper.parse_sheet_formulas(sheet_formulas)
+                if ai_parsed and ai_parsed.get("formula_summary"):
+                    logger.info("Hugging Face AI Formula Summary: %s", ai_parsed.get("formula_summary"))
     except Exception as formula_exc:
         logger.warning(f"Could not load dynamic formulas from sheet: {formula_exc}")
 
