@@ -13,11 +13,13 @@ async function bridgeFetch(path, options = {}) {
 
 function validJob(job) {
   try {
+    if (!job || job.type !== "SCRAPE_SPR_STOCK") return false;
     const url = new URL(job.url);
-    return job.type === "SCRAPE_SPR_STOCK" &&
-      url.protocol === "https:" &&
-      url.hostname === "www.spradvantage.com" &&
-      /^[A-Z0-9._-]{2,40}$/.test(String(job.item_number || ""));
+    const isDirect = Boolean(job.direct_url);
+    const validProto = url.protocol === "https:" || url.protocol === "http:";
+    if (!validProto) return false;
+    if (isDirect) return true;
+    return /^[A-Z0-9._\-/:?&=%#]{2,100}$/i.test(String(job.item_number || ""));
   } catch (_error) {
     return false;
   }

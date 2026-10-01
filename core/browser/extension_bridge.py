@@ -187,15 +187,19 @@ class ExtensionBridgeSession:
         return self._submit_job(job, f"ASIN {asin}", "Profile 1 extension")
 
     def submit_source_stock(self, item_number: str) -> Dict[str, Any]:
-        item_number = str(item_number).strip().upper()
+        raw_val = str(item_number or "").strip()
+        is_url = bool(raw_val.startswith("http://") or raw_val.startswith("https://"))
+        base_portal = getattr(settings, "SOURCE_PORTAL_URL", "https://www.spradvantage.com/")
         job = {
             "id": uuid.uuid4().hex,
             "type": "SCRAPE_SPR_STOCK",
-            "item_number": item_number,
-            "url": "https://www.spradvantage.com/",
+            "item_number": raw_val.upper() if not is_url else "",
+            "item_url": raw_val if is_url else "",
+            "url": raw_val if is_url else base_portal,
+            "direct_url": is_url,
         }
         return self._submit_job(
-            job, f"source item {item_number}", "SPR Stock Bridge extension"
+            job, f"source item {raw_val}", "Source Stock Bridge extension"
         )
 
     def _submit_job(self, job, subject, extension_label) -> Dict[str, Any]:

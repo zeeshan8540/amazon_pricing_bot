@@ -10,13 +10,20 @@ class SprStockExtensionScraper:
         self.bridge = bridge
 
     def check_stock(self, item_number):
-        item_number = str(item_number or "").strip().upper()
-        if not re.fullmatch(r"[A-Z0-9._-]{2,40}", item_number):
-            return {"status": "FAILED", "total_stock": None, "error_msg": "Invalid source item number"}
+        raw_val = str(item_number or "").strip()
+        is_url = bool(re.match(r"^https?://", raw_val, re.I))
+        if not is_url:
+            clean_item = raw_val.upper()
+            if not re.fullmatch(r"[A-Z0-9._\-/:?&=%#]{2,100}", clean_item):
+                return {"status": "FAILED", "total_stock": None, "error_msg": "Invalid source item number or URL"}
+            target_val = clean_item
+        else:
+            target_val = raw_val
+
         try:
-            result = self.bridge.submit_source_stock(item_number)
+            result = self.bridge.submit_source_stock(target_val)
         except Exception as exc:
-            logger.error("SPR stock lookup failed for %s: %s", item_number, exc)
+            logger.error("Source stock lookup failed for %s: %s", target_val, exc)
             return {"status": "FAILED", "total_stock": None, "error_msg": str(exc)}
         if result.get("status") != "SUCCESS":
             return {
