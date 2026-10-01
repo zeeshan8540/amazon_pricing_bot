@@ -21,21 +21,21 @@ class Settings:
         "SELLER_CENTRAL_MODE", "gologin" if USE_GOLOGIN else "selenium"
     ).strip().lower()
     SELLER_EXTENSION_HOST = os.getenv("SELLER_EXTENSION_HOST", "127.0.0.1")
-    SELLER_EXTENSION_PORT = int(os.getenv("SELLER_EXTENSION_PORT", 8766))
-    SELLER_EXTENSION_TIMEOUT = int(os.getenv("SELLER_EXTENSION_TIMEOUT", 240))
+    SELLER_EXTENSION_PORT = int(os.getenv("SELLER_EXTENSION_PORT", os.getenv("SELLER_PORT", 8766)))
+    SELLER_EXTENSION_TIMEOUT = int(os.getenv("SELLER_EXTENSION_TIMEOUT", os.getenv("SELLER_TIMEOUT", 240)))
 
     # Standard Chrome Profile Path (for Business Prime login session)
     BUSINESS_BROWSER_MODE = os.getenv("BUSINESS_BROWSER_MODE", "selenium").strip().lower()
     CHROME_PROFILE_PATH = os.getenv("CHROME_PROFILE_PATH", "")
     BUSINESS_EXTENSION_HOST = os.getenv("BUSINESS_EXTENSION_HOST", "127.0.0.1")
-    BUSINESS_EXTENSION_PORT = int(os.getenv("BUSINESS_EXTENSION_PORT", 8765))
-    BUSINESS_EXTENSION_TIMEOUT = int(os.getenv("BUSINESS_EXTENSION_TIMEOUT", 240))
+    BUSINESS_EXTENSION_PORT = int(os.getenv("BUSINESS_EXTENSION_PORT", os.getenv("BUSINESS_PORT", 8765)))
+    BUSINESS_EXTENSION_TIMEOUT = int(os.getenv("BUSINESS_EXTENSION_TIMEOUT", os.getenv("BUSINESS_TIMEOUT", 240)))
 
-    # Logged-in SPR/Empower Central source-stock extension.
-    SOURCE_STOCK_ENABLED = os.getenv("SOURCE_STOCK_ENABLED", "False").lower() in ("true", "1", "yes")
-    SOURCE_EXTENSION_HOST = os.getenv("SOURCE_EXTENSION_HOST", "127.0.0.1")
-    SOURCE_EXTENSION_PORT = int(os.getenv("SOURCE_EXTENSION_PORT", 8767))
-    SOURCE_EXTENSION_TIMEOUT = int(os.getenv("SOURCE_EXTENSION_TIMEOUT", 120))
+    # Logged-in source-stock extension.
+    SOURCE_STOCK_ENABLED = os.getenv("SOURCE_STOCK_ENABLED", os.getenv("SPR_STOCK_ENABLED", "False")).lower() in ("true", "1", "yes")
+    SOURCE_EXTENSION_HOST = os.getenv("SOURCE_EXTENSION_HOST", os.getenv("SPR_EXTENSION_HOST", "127.0.0.1"))
+    SOURCE_EXTENSION_PORT = int(os.getenv("SOURCE_EXTENSION_PORT", os.getenv("SPR_EXTENSION_PORT", os.getenv("SOURCE_PORT", os.getenv("SPR_PORT", 8767)))))
+    SOURCE_EXTENSION_TIMEOUT = int(os.getenv("SOURCE_EXTENSION_TIMEOUT", os.getenv("SPR_EXTENSION_TIMEOUT", os.getenv("SOURCE_TIMEOUT", os.getenv("SPR_TIMEOUT", 120)))))
 
     # Sheets Configuration
     SPREADSHEET_ID = os.getenv("SPREADSHEET_ID", "")
@@ -48,22 +48,22 @@ class Settings:
 
     # Pricing Rules / Defaults
     DRY_RUN = os.getenv("DRY_RUN", "True").lower() in ("true", "1", "yes")
-    TARGET_ROI = float(os.getenv("TARGET_ROI", 2.0))
-    MIN_MARGIN = float(os.getenv("MIN_MARGIN", 1.6))
-    AMAZON_REFERRAL_FEE_PCT = float(os.getenv("AMAZON_REFERRAL_FEE_PCT", 15.0))
+    TARGET_ROI = float(os.getenv("TARGET_ROI", os.getenv("TARGET_ROI_PERCENT", 2.0)))
+    MIN_MARGIN = float(os.getenv("MIN_MARGIN", os.getenv("MINIMUM_MARGIN_PERCENT", 1.6)))
+    AMAZON_REFERRAL_FEE_PCT = float(os.getenv("AMAZON_REFERRAL_FEE_PCT", os.getenv("REFERRAL_FEE_PERCENT", 15.0)))
     SHIPPING_COST_PER_ITEM = float(os.getenv("SHIPPING_COST_PER_ITEM", 0.0))
 
     # Inventory / Quantity Rules
     # Minimum sellable source units after applying the multiplier before the bot
     # treats a product as out-of-stock and sets Seller Central FBM qty to 0.
-    MIN_SOURCE_UNITS = int(os.getenv("MIN_SOURCE_UNITS", 50))
+    MIN_SOURCE_UNITS = int(os.getenv("MIN_SOURCE_UNITS", os.getenv("MIN_SPR_UNITS", 50)))
     # Divisor applied to source units to derive the conservative FBM listing qty.
     # e.g. 2 means we list half of available source units.
-    INVENTORY_SAFETY_DIVISOR = int(os.getenv("INVENTORY_SAFETY_DIVISOR", 2))
+    INVENTORY_SAFETY_DIVISOR = int(os.getenv("INVENTORY_SAFETY_DIVISOR", os.getenv("SAFETY_DIVISOR", 2)))
     # Maximum number of B2B quantity-discount tiers to apply per listing.
     MAX_DISCOUNT_TIERS = int(os.getenv("MAX_DISCOUNT_TIERS", 5))
     # Maximum quantity the bot will check in the Amazon Business Prime offers panel.
-    MAX_QUANTITY_CHECK = int(os.getenv("MAX_QUANTITY_CHECK", 30))
+    MAX_QUANTITY_CHECK = int(os.getenv("MAX_QUANTITY_CHECK", os.getenv("MAX_QTY_CHECK", 30)))
 
     def validate(self, dry_run: bool) -> None:
         """Fail early on configuration that would produce unsafe partial runs."""
