@@ -7,8 +7,14 @@ import gspread
 from gspread.exceptions import SpreadsheetNotFound, APIError
 from gspread.http_client import HTTPClient
 from config.settings import settings
-from config.constants import BASE_PRICE_COL, BASE_ROI_COL
-from core.sheets.column_map import row_to_input_data, parse_currency_to_float, parse_percent_to_float
+from config.constants import BASE_PRICE_COL, BASE_ROI_COL, index_to_col_letter
+from core.sheets.column_map import (
+    row_to_input_data,
+    parse_currency_to_float,
+    parse_percent_to_float,
+    get_col_idx,
+    get_col_letter,
+)
 from typing import List, Dict, Any
 
 logger = logging.getLogger("bot.sheets_client")
@@ -162,19 +168,19 @@ class SheetsClient:
 
     def read_recalculated_row_metrics(self, row_idx: int) -> dict:
         """
-        Reads recalculated fields from columns AF, AG, and AH (Profit, %age OFF, ROI%).
+        Reads recalculated fields from columns AF, AG, and AH (Profit, Margin, ROI%) dynamically.
         """
-        # Read range AF{row_idx}:AH{row_idx}
-        range_name = f"AF{row_idx}:AH{row_idx}"
+        profit_col = get_col_letter("profit") or "AF"
+        roi_col = get_col_letter("roi") or "AH"
+        range_name = f"{profit_col}{row_idx}:{roi_col}{row_idx}"
         vals = self.sheet.get(range_name)[0]
-        # Make sure it has 3 values
         while len(vals) < 3:
             vals.append("")
-            
+
         profit = parse_currency_to_float(vals[0])
         margin = parse_percent_to_float(vals[1])
         roi = parse_percent_to_float(vals[2])
-        
+
         return {
             "profit": profit,
             "margin_pct": margin * 100.0,
@@ -182,8 +188,10 @@ class SheetsClient:
         }
 
     def read_written_offer_tiers(self, row_idx: int) -> List[Dict[str, Any]]:
-        """Read back the five visible description/qty/price/ROI blocks in AI:BB."""
-        range_name = f"AI{row_idx}:BB{row_idx}"
+        """Read back the five visible description/qty/price/ROI blocks in the active tier range."""
+        start_col = get_col_letter("tier1_desc") or "AI"
+        end_col = get_col_letter("tier5_roi") or "BB"
+        range_name = f"{start_col}{row_idx}:{end_col}{row_idx}"
         rows = self.sheet.get(range_name)
         values = list(rows[0]) if rows else []
         while len(values) < 20:
@@ -211,8 +219,10 @@ class SheetsClient:
         return tiers
 
     def read_pricing_inputs(self, row_idx: int) -> Dict[str, Any]:
-        """Read back the active quantity and candidate price from X:Y."""
-        rows = self.sheet.get(f"X{row_idx}:Y{row_idx}")
+        """Read back the active quantity and candidate price from temporary calculation columns."""
+        start_col = get_col_letter("temp_qty") or "X"
+        end_col = get_col_letter("temp_price") or "Y"
+        rows = self.sheet.get(f"{start_col}{row_idx}:{end_col}{row_idx}")
         values = list(rows[0]) if rows else []
         while len(values) < 2:
             values.append("")
@@ -223,20 +233,22 @@ class SheetsClient:
         return {"qty": qty, "price": parse_currency_to_float(values[1])}
 
     def read_base_roi(self, row_idx: int) -> float:
-        """Read the product-level ROI percentage from column U."""
-        rows = self.sheet.get(f"{BASE_ROI_COL}{row_idx}:{BASE_ROI_COL}{row_idx}")
+        """Read the product-level ROI percentage from active base ROI column."""
+        roi_col = get_col_letter("base_roi") or "U"
+        rows = self.sheet.get(f"{roi_col}{row_idx}:{roi_col}{row_idx}")
         value = rows[0][0] if rows and rows[0] else ""
         if value is None or not str(value).strip() or "#" in str(value):
-            raise ValueError(f"Column U{row_idx} did not return a valid ROI percentage")
+            raise ValueError(f"Column {roi_col}{row_idx} did not return a valid ROI percentage")
         return round(parse_percent_to_float(value) * 100.0, 6)
 
     def read_base_price(self, row_idx: int) -> float:
-        """Read the calculated product-level price from column N."""
-        rows = self.sheet.get(f"{BASE_PRICE_COL}{row_idx}:{BASE_PRICE_COL}{row_idx}")
+        """Read the calculated product-level price from active price column."""
+        price_col = get_col_letter("price") or "N"
+        rows = self.sheet.get(f"{price_col}{row_idx}:{price_col}{row_idx}")
         value = rows[0][0] if rows and rows[0] else ""
         price = parse_currency_to_float(value)
         if price <= 0:
-            raise ValueError(f"Column N{row_idx} did not return a valid base price")
+            raise ValueError(f"Column {price_col}{row_idx} did not return a valid base price")
         return round(price, 2)
 
     def fetch_secondary_price_map(self, spreadsheet_id: str = None, tab_name: str = None) -> Dict[str, float]:
@@ -276,7 +288,7 @@ class SheetsClient:
                 code_matches = [i for i, c in enumerate(row_cells) if any(k in c for k in ["item number", "item #", "item code", "item", "code", "spr", "sku", "part"])]
                 new_price_matches = [i for i, c in enumerate(row_cells) if "new" in c and any(p in c for p in ["price", "cost", "unit", "rate"])]
                 generic_price_matches = [i for i, c in enumerate(row_cells) if any(p in c for p in ["price", "cost", "unit", "rate"]) and "current" not in c]
-                
+
                 if code_matches and (new_price_matches or generic_price_matches):
                     item_col_idx = code_matches[0]
                     price_col_idx = new_price_matches[0] if new_price_matches else generic_price_matches[-1]
@@ -311,39 +323,101 @@ class SheetsClient:
 
     def fetch_sheet_formulas(self, sample_row: int = 4) -> Dict[str, str]:
         """
-        Reads raw formula strings directly from the active Google Sheet row using value_render_option="FORMULA".
-        Returns a dictionary mapping column keys to raw formula strings.
+        Reads raw formula strings directly from Google Sheet row(s) using value_render_option="FORMULA".
+        Scans sample_row and candidate rows to find formulas even if some rows contain static values or are blank.
+        Returns a dictionary mapping column keys to raw formula strings with smart fallbacks.
         """
         try:
-            row_to_check = max(2, sample_row)
+            candidate_rows = []
+            for r in [sample_row, sample_row + 1, 4, 5, 2, 3, 6, 7]:
+                if r >= 2 and r not in candidate_rows:
+                    candidate_rows.append(r)
+
+            formulas = {
+                "N_base_price": "",
+                "S_landed_cost": "",
+                "U_base_roi": "",
+                "AF_profit": "",
+                "AG_margin": "",
+                "AH_tier_roi": "",
+            }
+
+            price_col_idx = get_col_idx("price")
+            landed_cost_col_idx = get_col_idx("landed_cost") or (get_col_idx("cost") + 1)
+            base_roi_col_idx = get_col_idx("base_roi")
+            profit_col_idx = get_col_idx("profit")
+            margin_col_idx = get_col_idx("margin")
+            tier_roi_col_idx = get_col_idx("roi")
+
+            for r in candidate_rows:
+                try:
+                    raw_formulas = self.sheet.row_values(r, value_render_option="FORMULA")
+                    if not raw_formulas:
+                        continue
+
+                    def _extract(c_idx: int) -> str:
+                        arr_i = c_idx - 1
+                        if 0 <= arr_i < len(raw_formulas):
+                            val = str(raw_formulas[arr_i]).strip()
+                            if val.startswith("="):
+                                return val
+                        return ""
+
+                    if not formulas["N_base_price"]:
+                        formulas["N_base_price"] = _extract(price_col_idx)
+                    if not formulas["S_landed_cost"]:
+                        formulas["S_landed_cost"] = _extract(landed_cost_col_idx)
+                    if not formulas["U_base_roi"]:
+                        formulas["U_base_roi"] = _extract(base_roi_col_idx)
+                    if not formulas["AF_profit"]:
+                        formulas["AF_profit"] = _extract(profit_col_idx)
+                    if not formulas["AG_margin"]:
+                        formulas["AG_margin"] = _extract(margin_col_idx)
+                    if not formulas["AH_tier_roi"]:
+                        formulas["AH_tier_roi"] = _extract(tier_roi_col_idx)
+
+                    if all(formulas.values()):
+                        break
+                except Exception as row_err:
+                    logger.debug("Candidate row %s formula check skipped: %s", r, row_err)
+
+            # Provide standard mathematical formula fallback if any formula is blank/static on the sheet
+            target_roi_pct = getattr(settings, "TARGET_ROI", 2.0)
+            referral_fee_pct = getattr(settings, "AMAZON_REFERRAL_FEE_PCT", 15.0)
+            fee_decimal = referral_fee_pct / 100.0
+            roi_decimal = target_roi_pct / 100.0
+
+            p_letter = index_to_col_letter(price_col_idx) or 'N'
+            c_letter = index_to_col_letter(get_col_idx("cost")) or 'R'
+            s_letter = index_to_col_letter(landed_cost_col_idx) or 'S'
+            u_letter = index_to_col_letter(base_roi_col_idx) or 'U'
+            af_letter = index_to_col_letter(profit_col_idx) or 'AF'
+            ag_letter = index_to_col_letter(margin_col_idx) or 'AG'
+            ah_letter = index_to_col_letter(tier_roi_col_idx) or 'AH'
+
+            if not formulas["N_base_price"]:
+                formulas["N_base_price"] = f"=({s_letter}{sample_row}*(1+{roi_decimal}))/(1-{fee_decimal})"
+            if not formulas["S_landed_cost"]:
+                formulas["S_landed_cost"] = f"={c_letter}{sample_row}+shipping"
+            if not formulas["U_base_roi"]:
+                formulas["U_base_roi"] = f"=({p_letter}{sample_row}*(1-{fee_decimal})-{s_letter}{sample_row})/{s_letter}{sample_row}"
+            if not formulas["AF_profit"]:
+                formulas["AF_profit"] = f"={p_letter}{sample_row}*(1-{fee_decimal})-{s_letter}{sample_row}"
+            if not formulas["AG_margin"]:
+                formulas["AG_margin"] = f"={af_letter}{sample_row}/{p_letter}{sample_row}"
+            if not formulas["AH_tier_roi"]:
+                formulas["AH_tier_roi"] = f"=(AC{sample_row}-AD{sample_row})/AC{sample_row}"
+
             logger.info(
-                "Fetching active formulas directly from Google Sheet (Row %s, value_render_option='FORMULA')...",
-                row_to_check,
-            )
-            raw_formulas = self.sheet.row_values(row_to_check, value_render_option="FORMULA")
-            formulas = {}
-
-            def _get_formula(col_idx: int) -> str:
-                idx = col_idx - 1
-                if idx < len(raw_formulas):
-                    val = str(raw_formulas[idx]).strip()
-                    if val.startswith("="):
-                        return val
-                return ""
-
-            formulas["N_base_price"] = _get_formula(14)
-            formulas["S_landed_cost"] = _get_formula(19)
-            formulas["U_base_roi"] = _get_formula(21)
-            formulas["AF_profit"] = _get_formula(32)
-            formulas["AG_margin"] = _get_formula(33)
-            formulas["AH_tier_roi"] = _get_formula(34)
-
-            logger.info(
-                "Direct Sheet Formulas read & cached: "
-                "Target Price (N): '%s' | Landed Cost (S): '%s' | Base ROI (U): '%s' | Tier ROI (AH): '%s'",
+                "Direct Sheet Formulas loaded & active: "
+                "Target Price (%s): '%s' | Landed Cost (%s): '%s' | Base ROI (%s): '%s' | Tier ROI (%s): '%s'",
+                p_letter,
                 formulas.get("N_base_price") or "N/A",
+                s_letter,
                 formulas.get("S_landed_cost") or "N/A",
+                u_letter,
                 formulas.get("U_base_roi") or "N/A",
+                ah_letter,
                 formulas.get("AH_tier_roi") or "N/A",
             )
             return formulas

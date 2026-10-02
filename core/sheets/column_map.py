@@ -1,126 +1,373 @@
+import os
 import re
+import json
+import logging
 from typing import List, Dict, Any
-from config.constants import START_WRITE_IDX, END_WRITE_IDX, COL_MAP
+from config.constants import (
+    col_letter_to_index,
+    index_to_col_letter,
+    update_constants_from_positions,
+)
 
-# Mega SP Richard Column Definitions (1-indexed)
-COL_ASIN = 3         # Col C
-COL_LINK = 4         # Col D
-COL_ITEM_NUMBER = 5  # Col E (source supplier item number)
-COL_MULTIPLIER = 6   # Col F
-COL_RESTRICTION = 7  # Col G (listing/inventory restriction notes)
-COL_STOCK_STATUS = 9 # Col I
-COL_TITLE = 10       # Col J
-COL_WEIGHT = 13      # Col M (LB for one Amazon sellable unit)
-COL_PRICE = 14       # Col N
-COL_COST = 18        # Col R
-COL_QTY = 24         # Col X (Temporary QTY input)
-COL_DIS_UNIT_PRICE = 25  # Col Y (Temporary Price input)
-COL_PROFIT = 32      # Col AF
-COL_ROI = 34         # Col AH (ROI%)
+logger = logging.getLogger("bot.column_map")
 
-# B2B Quantity Discount Tiers Columns
-COL_TIER1_DESC = 35   # AI
-COL_TIER1_QTY = 36    # AJ
-COL_TIER1_PRICE = 37  # AK
-COL_TIER1_ROI = 38    # AL
+# Canonical default column positions (1-indexed)
+DEFAULT_COL_POSITIONS: Dict[str, int] = {
+    "asin": 3,              # Col C
+    "link": 4,              # Col D
+    "item_number": 5,       # Col E (Source / SPR Item Code)
+    "multiplier": 6,        # Col F
+    "restriction": 7,       # Col G
+    "stock_status": 9,      # Col I
+    "title": 10,            # Col J
+    "weight": 13,           # Col M
+    "price": 14,            # Col N
+    "cost": 18,             # Col R
+    "landed_cost": 19,      # Col S
+    "base_roi": 21,         # Col U
+    "temp_qty": 24,         # Col X
+    "temp_price": 25,       # Col Y
+    "profit": 32,           # Col AF
+    "margin": 33,           # Col AG
+    "roi": 34,              # Col AH
+    "tier1_desc": 35,       # Col AI
+    "tier1_qty": 36,        # Col AJ
+    "tier1_price": 37,      # Col AK
+    "tier1_roi": 38,        # Col AL
+    "tier2_desc": 39,       # Col AM
+    "tier2_qty": 40,        # Col AN
+    "tier2_price": 41,      # Col AO
+    "tier2_roi": 42,        # Col AP
+    "tier3_desc": 43,       # Col AQ
+    "tier3_qty": 44,        # Col AR
+    "tier3_price": 45,      # Col AS
+    "tier3_roi": 46,        # Col AT
+    "tier4_desc": 47,       # Col AU
+    "tier4_qty": 48,        # Col AV
+    "tier4_price": 49,      # Col AW
+    "tier4_roi": 50,        # Col AX
+    "tier5_desc": 51,       # Col AY
+    "tier5_qty": 52,        # Col AZ
+    "tier5_price": 53,      # Col BA
+    "tier5_roi": 54,        # Col BB
+    "bot_run_date": 55,     # Col BC
+    "bot_run_time": 56,     # Col BD
+    "decision_reason": 57,  # Col BE
+    "updated_result": 58,   # Col BF
+}
 
-COL_TIER2_DESC = 39   # AM
-COL_TIER2_QTY = 40    # AN
-COL_TIER2_PRICE = 41  # AO
-COL_TIER2_ROI = 42    # AP
+FIELD_ALIASES: Dict[str, List[str]] = {
+    "asin": ["asin", "amazon asin", "product asin", "asin / product code", "item asin", "col asin", "asin / sku"],
+    "link": ["amazon product url", "product url", "link", "url", "amazon link", "product link"],
+    "item_number": ["source item number", "spr item number", "item number", "item #", "item code", "source sku", "supplier sku", "sku", "part number", "part #", "item"],
+    "multiplier": ["quantity multiplier", "multiplier", "pack multiplier", "pack size", "pack qty", "unit multiplier", "multiplier x", "pack", "qty mult"],
+    "restriction": ["restriction status", "restriction", "brand restriction", "listing restriction", "gated"],
+    "stock_status": ["stock status", "inventory status", "stock", "availability", "source stock", "warehouse stock"],
+    "title": ["product title", "title", "item title", "name", "product name", "item name", "item description"],
+    "weight": ["weight lb", "weight (lb)", "weight (lbs)", "weight lbs", "weight", "item weight", "shipping weight"],
+    "price": ["target base price", "base price", "target price", "current price", "price", "sc price", "standard price", "amazon price"],
+    "cost": ["source cost", "cost", "unit cost", "prime cost", "supplier cost", "buy cost", "item cost"],
+    "landed_cost": ["landed cost", "total cost", "cost total"],
+    "base_roi": ["base roi", "base roi%", "roi", "roi%", "roi %", "return on investment"],
+    "temp_qty": ["temporary quantity", "temporary qty", "temp qty", "qty input", "calculation qty"],
+    "temp_price": ["temporary candidate price", "temporary price", "temp price", "discount unit price", "candidate price", "price input"],
+    "profit": ["calculated profit", "profit", "net profit", "unit profit"],
+    "margin": ["calculated margin", "margin", "margin %", "margin%", "profit margin"],
+    "roi": ["calculated roi", "calculated roi%", "tier roi", "tier roi%"],
+    "tier1_desc": ["tier 1 description", "tier 1 desc", "tier 1 details"],
+    "tier1_qty": ["tier 1 quantity", "tier 1 qty"],
+    "tier1_price": ["tier 1 price", "tier 1 discount price"],
+    "tier1_roi": ["tier 1 roi", "tier 1 roi%"],
+    "tier2_desc": ["tier 2 description", "tier 2 desc"],
+    "tier2_qty": ["tier 2 quantity", "tier 2 qty"],
+    "tier2_price": ["tier 2 price"],
+    "tier2_roi": ["tier 2 roi", "tier 2 roi%"],
+    "tier3_desc": ["tier 3 description", "tier 3 desc"],
+    "tier3_qty": ["tier 3 quantity", "tier 3 qty"],
+    "tier3_price": ["tier 3 price"],
+    "tier3_roi": ["tier 3 roi", "tier 3 roi%"],
+    "tier4_desc": ["tier 4 description", "tier 4 desc"],
+    "tier4_qty": ["tier 4 quantity", "tier 4 qty"],
+    "tier4_price": ["tier 4 price"],
+    "tier4_roi": ["tier 4 roi", "tier 4 roi%"],
+    "tier5_desc": ["tier 5 description", "tier 5 desc"],
+    "tier5_qty": ["tier 5 quantity", "tier 5 qty"],
+    "tier5_price": ["tier 5 price"],
+    "tier5_roi": ["tier 5 roi", "tier 5 roi%"],
+    "bot_run_date": ["run date", "bot run date", "last run date", "date"],
+    "bot_run_time": ["run time", "bot run time", "last run time", "time"],
+    "decision_reason": ["decision status", "decision reason", "reason", "pricing decision"],
+    "updated_result": ["updated result", "result", "update status", "update result"],
+}
 
-COL_TIER3_DESC = 43   # AQ
-COL_TIER3_QTY = 44    # AR
-COL_TIER3_PRICE = 45  # AS
-COL_TIER3_ROI = 46    # AT
+ACTIVE_COL_POSITIONS: Dict[str, int] = dict(DEFAULT_COL_POSITIONS)
 
-COL_TIER4_DESC = 47   # AU
-COL_TIER4_QTY = 48    # AV
-COL_TIER4_PRICE = 49  # AW
-COL_TIER4_ROI = 50    # AX
+# Dynamic variables for backward compatibility and fast access
+COL_ASIN = ACTIVE_COL_POSITIONS["asin"]
+COL_LINK = ACTIVE_COL_POSITIONS["link"]
+COL_ITEM_NUMBER = ACTIVE_COL_POSITIONS["item_number"]
+COL_MULTIPLIER = ACTIVE_COL_POSITIONS["multiplier"]
+COL_RESTRICTION = ACTIVE_COL_POSITIONS["restriction"]
+COL_STOCK_STATUS = ACTIVE_COL_POSITIONS["stock_status"]
+COL_TITLE = ACTIVE_COL_POSITIONS["title"]
+COL_WEIGHT = ACTIVE_COL_POSITIONS["weight"]
+COL_PRICE = ACTIVE_COL_POSITIONS["price"]
+COL_COST = ACTIVE_COL_POSITIONS["cost"]
+COL_QTY = ACTIVE_COL_POSITIONS["temp_qty"]
+COL_DIS_UNIT_PRICE = ACTIVE_COL_POSITIONS["temp_price"]
+COL_PROFIT = ACTIVE_COL_POSITIONS["profit"]
+COL_ROI = ACTIVE_COL_POSITIONS["roi"]
 
-COL_TIER5_DESC = 51   # AY
-COL_TIER5_QTY = 52    # AZ
-COL_TIER5_PRICE = 53  # BA
-COL_TIER5_ROI = 54    # BB
+COL_TIER1_DESC = ACTIVE_COL_POSITIONS["tier1_desc"]
+COL_TIER1_QTY = ACTIVE_COL_POSITIONS["tier1_qty"]
+COL_TIER1_PRICE = ACTIVE_COL_POSITIONS["tier1_price"]
+COL_TIER1_ROI = ACTIVE_COL_POSITIONS["tier1_roi"]
 
-def parse_multiplier(val: str) -> int:
+COL_TIER2_DESC = ACTIVE_COL_POSITIONS["tier2_desc"]
+COL_TIER2_QTY = ACTIVE_COL_POSITIONS["tier2_qty"]
+COL_TIER2_PRICE = ACTIVE_COL_POSITIONS["tier2_price"]
+COL_TIER2_ROI = ACTIVE_COL_POSITIONS["tier2_roi"]
+
+COL_TIER3_DESC = ACTIVE_COL_POSITIONS["tier3_desc"]
+COL_TIER3_QTY = ACTIVE_COL_POSITIONS["tier3_qty"]
+COL_TIER3_PRICE = ACTIVE_COL_POSITIONS["tier3_price"]
+COL_TIER3_ROI = ACTIVE_COL_POSITIONS["tier3_roi"]
+
+COL_TIER4_DESC = ACTIVE_COL_POSITIONS["tier4_desc"]
+COL_TIER4_QTY = ACTIVE_COL_POSITIONS["tier4_qty"]
+COL_TIER4_PRICE = ACTIVE_COL_POSITIONS["tier4_price"]
+COL_TIER4_ROI = ACTIVE_COL_POSITIONS["tier4_roi"]
+
+COL_TIER5_DESC = ACTIVE_COL_POSITIONS["tier5_desc"]
+COL_TIER5_QTY = ACTIVE_COL_POSITIONS["tier5_qty"]
+COL_TIER5_PRICE = ACTIVE_COL_POSITIONS["tier5_price"]
+COL_TIER5_ROI = ACTIVE_COL_POSITIONS["tier5_roi"]
+
+
+def normalize_field_name(name: str) -> str:
+    """Matches any user-defined or sheet header text to a canonical field key."""
+    if not name:
+        return ""
+    cleaned = re.sub(r'[^a-z0-9]', '', str(name).lower())
+    for canonical, aliases in FIELD_ALIASES.items():
+        for alias in aliases:
+            if cleaned == re.sub(r'[^a-z0-9]', '', alias.lower()):
+                return canonical
+    return ""
+
+
+def get_col_idx(canonical_name: str) -> int:
+    """Returns 1-based column index for the canonical field name."""
+    return ACTIVE_COL_POSITIONS.get(canonical_name, DEFAULT_COL_POSITIONS.get(canonical_name, 1))
+
+
+def get_col_letter(canonical_name: str) -> str:
+    """Returns spreadsheet column letter (e.g. 'C', 'AI') for the field."""
+    return index_to_col_letter(get_col_idx(canonical_name))
+
+
+def sync_global_columns() -> None:
+    """Synchronizes module-level constants with active column positions."""
+    global COL_ASIN, COL_LINK, COL_ITEM_NUMBER, COL_MULTIPLIER, COL_RESTRICTION
+    global COL_STOCK_STATUS, COL_TITLE, COL_WEIGHT, COL_PRICE, COL_COST
+    global COL_QTY, COL_DIS_UNIT_PRICE, COL_PROFIT, COL_ROI
+    global COL_TIER1_DESC, COL_TIER1_QTY, COL_TIER1_PRICE, COL_TIER1_ROI
+    global COL_TIER2_DESC, COL_TIER2_QTY, COL_TIER2_PRICE, COL_TIER2_ROI
+    global COL_TIER3_DESC, COL_TIER3_QTY, COL_TIER3_PRICE, COL_TIER3_ROI
+    global COL_TIER4_DESC, COL_TIER4_QTY, COL_TIER4_PRICE, COL_TIER4_ROI
+    global COL_TIER5_DESC, COL_TIER5_QTY, COL_TIER5_PRICE, COL_TIER5_ROI
+
+    COL_ASIN = ACTIVE_COL_POSITIONS.get("asin", 3)
+    COL_LINK = ACTIVE_COL_POSITIONS.get("link", 4)
+    COL_ITEM_NUMBER = ACTIVE_COL_POSITIONS.get("item_number", 5)
+    COL_MULTIPLIER = ACTIVE_COL_POSITIONS.get("multiplier", 6)
+    COL_RESTRICTION = ACTIVE_COL_POSITIONS.get("restriction", 7)
+    COL_STOCK_STATUS = ACTIVE_COL_POSITIONS.get("stock_status", 9)
+    COL_TITLE = ACTIVE_COL_POSITIONS.get("title", 10)
+    COL_WEIGHT = ACTIVE_COL_POSITIONS.get("weight", 13)
+    COL_PRICE = ACTIVE_COL_POSITIONS.get("price", 14)
+    COL_COST = ACTIVE_COL_POSITIONS.get("cost", 18)
+    COL_QTY = ACTIVE_COL_POSITIONS.get("temp_qty", 24)
+    COL_DIS_UNIT_PRICE = ACTIVE_COL_POSITIONS.get("temp_price", 25)
+    COL_PROFIT = ACTIVE_COL_POSITIONS.get("profit", 32)
+    COL_ROI = ACTIVE_COL_POSITIONS.get("roi", 34)
+
+    COL_TIER1_DESC = ACTIVE_COL_POSITIONS.get("tier1_desc", 35)
+    COL_TIER1_QTY = ACTIVE_COL_POSITIONS.get("tier1_qty", 36)
+    COL_TIER1_PRICE = ACTIVE_COL_POSITIONS.get("tier1_price", 37)
+    COL_TIER1_ROI = ACTIVE_COL_POSITIONS.get("tier1_roi", 38)
+
+    COL_TIER2_DESC = ACTIVE_COL_POSITIONS.get("tier2_desc", 39)
+    COL_TIER2_QTY = ACTIVE_COL_POSITIONS.get("tier2_qty", 40)
+    COL_TIER2_PRICE = ACTIVE_COL_POSITIONS.get("tier2_price", 41)
+    COL_TIER2_ROI = ACTIVE_COL_POSITIONS.get("tier2_roi", 42)
+
+    COL_TIER3_DESC = ACTIVE_COL_POSITIONS.get("tier3_desc", 43)
+    COL_TIER3_QTY = ACTIVE_COL_POSITIONS.get("tier3_qty", 44)
+    COL_TIER3_PRICE = ACTIVE_COL_POSITIONS.get("tier3_price", 45)
+    COL_TIER3_ROI = ACTIVE_COL_POSITIONS.get("tier3_roi", 46)
+
+    COL_TIER4_DESC = ACTIVE_COL_POSITIONS.get("tier4_desc", 47)
+    COL_TIER4_QTY = ACTIVE_COL_POSITIONS.get("tier4_qty", 48)
+    COL_TIER4_PRICE = ACTIVE_COL_POSITIONS.get("tier4_price", 49)
+    COL_TIER4_ROI = ACTIVE_COL_POSITIONS.get("tier4_roi", 50)
+
+    COL_TIER5_DESC = ACTIVE_COL_POSITIONS.get("tier5_desc", 51)
+    COL_TIER5_QTY = ACTIVE_COL_POSITIONS.get("tier5_qty", 52)
+    COL_TIER5_PRICE = ACTIVE_COL_POSITIONS.get("tier5_price", 53)
+    COL_TIER5_ROI = ACTIVE_COL_POSITIONS.get("tier5_roi", 54)
+
+    update_constants_from_positions(ACTIVE_COL_POSITIONS)
+
+
+def load_column_mappings(mappings_input: Any = None) -> Dict[str, int]:
+    """
+    Loads dynamic column mappings in real time from:
+    1. Direct dictionary/list argument
+    2. Environment variable MAPPINGS_JSON
+    3. column_mappings.json file in working directory
+    """
+    raw_mappings = None
+
+    if mappings_input:
+        raw_mappings = mappings_input
+    elif os.getenv("MAPPINGS_JSON"):
+        try:
+            raw_mappings = json.loads(os.getenv("MAPPINGS_JSON"))
+        except Exception as err:
+            logger.warning("Failed to parse MAPPINGS_JSON environment variable: %s", err)
+
+    if not raw_mappings and os.path.exists("column_mappings.json"):
+        try:
+            with open("column_mappings.json", "r", encoding="utf-8") as f:
+                raw_mappings = json.load(f)
+        except Exception as err:
+            logger.warning("Failed to read column_mappings.json: %s", err)
+
+    if isinstance(raw_mappings, dict) and "mappings" in raw_mappings:
+        raw_mappings = raw_mappings["mappings"]
+
+    if isinstance(raw_mappings, list):
+        for item in raw_mappings:
+            if not isinstance(item, dict):
+                continue
+            col_val = item.get("column") or item.get("col") or item.get("col_letter") or ""
+            field_name = item.get("fieldName") or item.get("field") or item.get("name") or ""
+            col_idx = col_letter_to_index(str(col_val))
+            canonical = normalize_field_name(field_name)
+            if canonical and col_idx > 0:
+                ACTIVE_COL_POSITIONS[canonical] = col_idx
+
+    sync_global_columns()
+
+    logger.info(
+        "Real-time column mapping active: ASIN=Col %s (%s), Link=Col %s (%s), "
+        "Cost=Col %s (%s), Price=Col %s (%s), Multiplier=Col %s (%s), "
+        "Weight=Col %s (%s), Stock=Col %s (%s), Base ROI=Col %s (%s)",
+        COL_ASIN, index_to_col_letter(COL_ASIN),
+        COL_LINK, index_to_col_letter(COL_LINK),
+        COL_COST, index_to_col_letter(COL_COST),
+        COL_PRICE, index_to_col_letter(COL_PRICE),
+        COL_MULTIPLIER, index_to_col_letter(COL_MULTIPLIER),
+        COL_WEIGHT, index_to_col_letter(COL_WEIGHT),
+        COL_STOCK_STATUS, index_to_col_letter(COL_STOCK_STATUS),
+        get_col_idx("base_roi"), index_to_col_letter(get_col_idx("base_roi")),
+    )
+
+    return dict(ACTIVE_COL_POSITIONS)
+
+
+# Automatically load mappings on module import
+load_column_mappings()
+
+
+def parse_multiplier(val: Any) -> int:
     """Parses quantity multiplier from Col F (e.g. 'x6' -> 6, 'X1' -> 1)."""
     if not val:
         return 1
-    val = str(val).lower().strip()
-    match = re.search(r'\d+', val)
+    val_str = str(val).lower().strip()
+    match = re.search(r'\d+', val_str)
     return int(match.group(0)) if match else 1
 
-def parse_percent_to_float(val: str) -> float:
-    """Converts a percentage string (e.g., '2.01%', '1.67%', '#DIV/0!') to a float fraction."""
+
+def parse_percent_to_float(val: Any) -> float:
+    """Converts a percentage string (e.g., '2.01%', '1.67%', '#DIV/0!', '#VALUE!') to float fraction."""
     if val is None or val == "":
         return 0.0
     if isinstance(val, (int, float)):
         return float(val)
     val_str = str(val).strip().replace('%', '')
-    if "#" in val_str or "div" in val_str.lower():
+    if "#" in val_str or "div" in val_str.lower() or "value" in val_str.lower() or "ref" in val_str.lower() or "n/a" in val_str.lower() or "nan" in val_str.lower():
         return 0.0
     try:
         return float(val_str) / 100.0
     except ValueError:
         return 0.0
 
-def parse_currency_to_float(val: str) -> float:
+
+def parse_currency_to_float(val: Any) -> float:
     """Converts currency string with symbols/commas to a float."""
-    if not val:
+    if val is None or val == "":
+        return 0.0
+    if isinstance(val, (int, float)):
+        return float(val)
+    val_str = str(val).strip()
+    if "#" in val_str or "div" in val_str.lower() or "value" in val_str.lower() or "ref" in val_str.lower() or "n/a" in val_str.lower() or "nan" in val_str.lower():
         return 0.0
     try:
-        cleaned = re.sub(r'[^\d.-]', '', str(val).replace(',', ''))
+        cleaned = re.sub(r'[^\d.-]', '', val_str.replace(',', ''))
         return float(cleaned) if cleaned else 0.0
     except ValueError:
         return 0.0
 
+
 def row_to_input_data(row_idx: int, row_values: List[Any]) -> Dict[str, Any]:
-    """Parses a sheet row list into an input data dictionary."""
+    """Parses a sheet row list into an input data dictionary using active mapped columns."""
     def get_val(col_idx: int, default: Any = "") -> Any:
         arr_idx = col_idx - 1
-        if arr_idx < len(row_values):
+        if 0 <= arr_idx < len(row_values):
             return str(row_values[arr_idx]).strip()
         return default
 
     # Current Price
-    price_val = get_val(COL_PRICE)
+    price_val = get_val(get_col_idx("price"))
     price = parse_currency_to_float(price_val)
 
     # Cost
-    cost_val = get_val(COL_COST)
+    cost_val = get_val(get_col_idx("cost"))
     cost = parse_currency_to_float(cost_val)
 
     # Multiplier
-    mult_val = get_val(COL_MULTIPLIER, "x1")
+    mult_val = get_val(get_col_idx("multiplier"), "x1")
     multiplier = parse_multiplier(mult_val)
 
     return {
         "row_idx": row_idx,
-        "asin": get_val(COL_ASIN),
-        "link": get_val(COL_LINK),
-        "item_number": get_val(COL_ITEM_NUMBER),
-        "restriction_status": get_val(COL_RESTRICTION),
-        "stock_status": get_val(COL_STOCK_STATUS),
-        "original_stock_status": get_val(COL_STOCK_STATUS),
-        "title": get_val(COL_TITLE),
-        "weight_lbs": parse_currency_to_float(get_val(COL_WEIGHT)),
+        "asin": get_val(get_col_idx("asin")),
+        "link": get_val(get_col_idx("link")),
+        "item_number": get_val(get_col_idx("item_number")),
+        "restriction_status": get_val(get_col_idx("restriction")),
+        "stock_status": get_val(get_col_idx("stock_status")),
+        "original_stock_status": get_val(get_col_idx("stock_status")),
+        "title": get_val(get_col_idx("title")),
+        "weight_lbs": parse_currency_to_float(get_val(get_col_idx("weight"))),
         "multiplier": multiplier,
         "current_price": price,
         "cost": cost,
     }
 
+
 def output_data_to_row_updates(output_data: Dict[str, Any]) -> List[Any]:
     """
     Converts a structured output dictionary into a list of cell values
-    exactly spanning the compact audit range BC:BF.
+    exactly spanning the active audit range.
     """
-    num_cols = END_WRITE_IDX - START_WRITE_IDX + 1
+    from config.constants import START_WRITE_IDX, END_WRITE_IDX, COL_MAP
+
+    num_cols = max(1, END_WRITE_IDX - START_WRITE_IDX + 1)
     row_values = [""] * num_cols
 
     for field, col_idx in COL_MAP.items():
-        # Get offset from start write index (0-based)
         offset = col_idx - START_WRITE_IDX
         if 0 <= offset < num_cols:
             if field == "updated_result":
@@ -128,9 +375,7 @@ def output_data_to_row_updates(output_data: Dict[str, Any]) -> List[Any]:
                 if explicit:
                     row_values[offset] = explicit
                 else:
-                    update_status = str(
-                        output_data.get("update_status", "")
-                    ).strip().upper()
+                    update_status = str(output_data.get("update_status", "")).strip().upper()
                     row_values[offset] = (
                         "Updated"
                         if update_status in {"SUCCESS", "QUEUED_FLAT_FILE"}
