@@ -57,23 +57,36 @@ DEFAULT_COL_POSITIONS: Dict[str, int] = {
 }
 
 FIELD_ALIASES: Dict[str, List[str]] = {
-    "asin": ["asin", "amazon asin", "product asin", "asin / product code", "item asin", "col asin", "asin / sku"],
+    "asin": ["asin", "asins", "amazon asin", "product asin", "asin / product code", "item asin", "col asin", "asin / sku"],
     "link": ["amazon product url", "product url", "link", "url", "amazon link", "product link"],
-    "item_number": ["source item number", "spr item number", "item number", "item #", "item code", "source sku", "supplier sku", "sku", "part number", "part #", "item"],
+    "item_number": ["source item number", "spr item number", "item number", "item #", "item code", "source sku", "supplier sku", "sku", "part number", "part #", "item", "source"],
     "multiplier": ["quantity multiplier", "multiplier", "pack multiplier", "pack size", "pack qty", "unit multiplier", "multiplier x", "pack", "qty mult"],
     "restriction": ["restriction status", "restriction", "brand restriction", "listing restriction", "gated"],
-    "stock_status": ["stock status", "inventory status", "stock", "availability", "source stock", "warehouse stock"],
-    "title": ["product title", "title", "item title", "name", "product name", "item name", "item description"],
-    "weight": ["weight lb", "weight (lb)", "weight (lbs)", "weight lbs", "weight", "item weight", "shipping weight"],
+    "stock_status": ["stock status", "inventory status", "stock", "availability", "source stock", "warehouse stock", "status"],
+    "title": ["product title", "title", "item title", "name", "product name", "item name", "item description", "products name", "products  name"],
+    "moq": ["moq", "minimum order quantity", "min order qty", "min qty"],
+    "bsr": ["bsr", "best seller rank", "sales rank"],
+    "weight": ["weight lb", "weight (lb)", "weight (lbs)", "weight lbs", "weight", "item weight", "shipping weight", "lb", "lbs"],
     "price": ["target base price", "base price", "target price", "current price", "price", "sc price", "standard price", "amazon price"],
+    "amazon_fee": ["amazon fees", "amazon fee", "referral fee", "fba fee"],
+    "shipping": ["shipping", "shipping cost", "ship cost", "freight"],
     "cost": ["source cost", "cost", "unit cost", "prime cost", "supplier cost", "buy cost", "item cost"],
     "landed_cost": ["landed cost", "total cost", "cost total"],
     "base_roi": ["base roi", "base roi%", "roi", "roi%", "roi %", "return on investment"],
-    "temp_qty": ["temporary quantity", "temporary qty", "temp qty", "qty input", "calculation qty"],
-    "temp_price": ["temporary candidate price", "temporary price", "temp price", "discount unit price", "candidate price", "price input"],
     "profit": ["calculated profit", "profit", "net profit", "unit profit"],
-    "margin": ["calculated margin", "margin", "margin %", "margin%", "profit margin"],
-    "roi": ["calculated roi", "calculated roi%", "tier roi", "tier roi%"],
+    "margin": ["calculated margin", "margin", "margin %", "margin%", "profit margin", "profit%"],
+    "disc": ["disc", "discount", "disc flag", "discount type"],
+    "temp_qty": ["temporary quantity", "temporary qty", "temp qty", "qty input", "calculation qty", "qty", "quantity"],
+    "temp_price": ["temporary candidate price", "temporary price", "temp price", "discount unit price", "dis unit price", "candidate price", "price input"],
+    "tier_shipping": ["tier shipping", "shipping"],
+    "tier_weight": ["tier weight", "tier lb", "tier lbs"],
+    "tier_revenue": ["tier total price", "total price", "tier revenue"],
+    "tier_dis_price": ["dis price", "discount price", "tier dis price"],
+    "tier_cost": ["tier cost", "dis cost"],
+    "tier_total_cost": ["tier total cost", "total cost"],
+    "tier_profit": ["tier profit", "profit"],
+    "tier_pct_off": ["%age off", "% age off", "percentage off", "percent off", "% off", "pct off"],
+    "roi": ["calculated roi", "calculated roi%", "tier roi", "tier roi%", "roi %", "roi%"],
     "tier1_desc": ["tier 1 description", "tier 1 desc", "tier 1 details"],
     "tier1_qty": ["tier 1 quantity", "tier 1 qty"],
     "tier1_price": ["tier 1 price", "tier 1 discount price"],
@@ -274,6 +287,93 @@ def load_column_mappings(mappings_input: Any = None) -> Dict[str, int]:
         get_col_idx("base_roi"), index_to_col_letter(get_col_idx("base_roi")),
     )
 
+    return dict(ACTIVE_COL_POSITIONS)
+
+
+def load_column_mappings_from_headers(headers: List[str]) -> Dict[str, int]:
+    """
+    Dynamically maps any user's Google Sheet columns from their header row strings.
+    Automatically handles two-phase layout:
+      Phase 1 (before QTY/Disc): Base metrics (Price, Cost, Shipping, Landed Cost, Profit, Base ROI)
+      Phase 2 (from QTY/Disc onward): Discount Tiers (QTY, Dis Unit Price, Shipping, LB, Total Price, Tier Cost, Tier Total Cost, Tier Profit, %age OFF, Tier ROI)
+    """
+    if not headers or not isinstance(headers, list):
+        return dict(ACTIVE_COL_POSITIONS)
+
+    in_discount_tier_zone = False
+
+    for col_idx, raw_header in enumerate(headers, 1):
+        if not raw_header:
+            continue
+        header_str = str(raw_header).strip()
+        cleaned_str = re.sub(r'[^a-z0-9]', '', header_str.lower())
+        if not cleaned_str:
+            continue
+
+        # Check if we crossed into the discount tier section
+        if cleaned_str in ("disc", "qty", "quantity", "disunitprice", "tempqty", "tempprice"):
+            in_discount_tier_zone = True
+
+        if not in_discount_tier_zone:
+            # Base Qty 1 Section
+            if cleaned_str in ("lb", "weight", "lbs", "weightlbs", "itemweight"):
+                ACTIVE_COL_POSITIONS["weight"] = col_idx
+            elif cleaned_str in ("price", "baseprice", "targetprice", "scprice", "amazonprice"):
+                ACTIVE_COL_POSITIONS["price"] = col_idx
+            elif cleaned_str in ("shipping", "shippingcost", "shipcost"):
+                ACTIVE_COL_POSITIONS["shipping"] = col_idx
+            elif cleaned_str in ("cost", "unitcost", "sourcecost", "buycost"):
+                ACTIVE_COL_POSITIONS["cost"] = col_idx
+            elif cleaned_str in ("totalcost", "landedcost", "costtotal"):
+                ACTIVE_COL_POSITIONS["landed_cost"] = col_idx
+            elif ("profit" in header_str.lower() and ("%" in header_str or "percent" in header_str)) or cleaned_str in ("margin", "profitmargin", "marginpct"):
+                ACTIVE_COL_POSITIONS["margin"] = col_idx
+            elif cleaned_str in ("profit", "netprofit", "unitprofit"):
+                ACTIVE_COL_POSITIONS["profit"] = col_idx
+            elif cleaned_str in ("roi", "baseroi", "returnoninvestment"):
+                ACTIVE_COL_POSITIONS["base_roi"] = col_idx
+            elif cleaned_str in ("asins", "asin"):
+                ACTIVE_COL_POSITIONS["asin"] = col_idx
+            elif cleaned_str in ("link", "url"):
+                ACTIVE_COL_POSITIONS["link"] = col_idx
+            elif cleaned_str in ("source", "item", "sku", "itemnumber"):
+                ACTIVE_COL_POSITIONS["item_number"] = col_idx
+            elif cleaned_str in ("status", "stock", "stockstatus"):
+                ACTIVE_COL_POSITIONS["stock_status"] = col_idx
+            elif cleaned_str in ("productsname", "name", "title", "productname"):
+                ACTIVE_COL_POSITIONS["title"] = col_idx
+            elif cleaned_str in ("moq", "minorderqty"):
+                ACTIVE_COL_POSITIONS["moq"] = col_idx
+            elif cleaned_str in ("bsr", "salesrank"):
+                ACTIVE_COL_POSITIONS["bsr"] = col_idx
+        else:
+            # Quantity Discount Tier Section
+            if cleaned_str in ("disc", "discount"):
+                ACTIVE_COL_POSITIONS["disc"] = col_idx
+            elif cleaned_str in ("qty", "quantity", "tempqty"):
+                ACTIVE_COL_POSITIONS["temp_qty"] = col_idx
+            elif cleaned_str in ("disunitprice", "tempprice", "discountunitprice"):
+                ACTIVE_COL_POSITIONS["temp_price"] = col_idx
+            elif cleaned_str in ("shipping", "tiershipping"):
+                ACTIVE_COL_POSITIONS["tier_shipping"] = col_idx
+            elif cleaned_str in ("lb", "lbs", "tierlb", "tierweight"):
+                ACTIVE_COL_POSITIONS["tier_weight"] = col_idx
+            elif cleaned_str in ("totalprice", "tierrevenue"):
+                ACTIVE_COL_POSITIONS["tier_revenue"] = col_idx
+            elif cleaned_str in ("disprice", "discountprice"):
+                ACTIVE_COL_POSITIONS["tier_dis_price"] = col_idx
+            elif cleaned_str in ("cost", "tiercost", "discost"):
+                ACTIVE_COL_POSITIONS["tier_cost"] = col_idx
+            elif cleaned_str in ("totalcost", "tiertotalcost"):
+                ACTIVE_COL_POSITIONS["tier_total_cost"] = col_idx
+            elif cleaned_str in ("profit", "tierprofit"):
+                ACTIVE_COL_POSITIONS["tier_profit"] = col_idx
+            elif cleaned_str in ("ageoff", "percentoff", "percentageoff", "pctoff"):
+                ACTIVE_COL_POSITIONS["tier_pct_off"] = col_idx
+            elif cleaned_str in ("roi", "roi%", "tierroi"):
+                ACTIVE_COL_POSITIONS["roi"] = col_idx
+
+    sync_global_columns()
     return dict(ACTIVE_COL_POSITIONS)
 
 

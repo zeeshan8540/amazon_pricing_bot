@@ -33,6 +33,59 @@ def clean_excel_formula(formula: str) -> str:
     expr = re.sub(r'([A-Za-z]+)\d+', r'\1', expr)
     return expr
 
+def evaluate_universal_sheet_row(
+    formulas_by_col: Dict[str, str],
+    initial_values: Dict[str, Any],
+    max_passes: int = 5
+) -> Dict[str, Any]:
+    """
+    Universally evaluates an entire spreadsheet row in memory across multiple topological passes.
+    Handles ANY number of intermediate formula columns, custom formulas, or arbitrary column layouts.
+    """
+    scope: Dict[str, Any] = {
+        "math": math,
+        "min": min,
+        "max": max,
+        "round": round,
+        "abs": abs,
+    }
+    for k, v in (initial_values or {}).items():
+        if isinstance(v, (int, float)):
+            scope[str(k).upper()] = float(v)
+            scope[str(k).lower()] = float(v)
+        else:
+            scope[str(k)] = v
+
+    cleaned_formulas: Dict[str, str] = {}
+    for col, f_str in (formulas_by_col or {}).items():
+        if not f_str or not isinstance(f_str, str):
+            continue
+        cleaned = clean_excel_formula(f_str)
+        if cleaned:
+            col_letter = re.sub(r'[^A-Za-z]', '', str(col)).upper()
+            if col_letter:
+                cleaned_formulas[col_letter] = cleaned
+
+    for pass_num in range(max_passes):
+        evaluated_in_pass = 0
+        for col_letter, expr in cleaned_formulas.items():
+            if col_letter in scope:
+                continue
+            try:
+                val = eval(expr, {"__builtins__": {}}, scope)
+                if val is not None:
+                    float_val = float(val)
+                    if math.isfinite(float_val):
+                        scope[col_letter] = float_val
+                        scope[col_letter.lower()] = float_val
+                        evaluated_in_pass += 1
+            except Exception:
+                pass
+        if evaluated_in_pass == 0:
+            break
+
+    return scope
+
 def evaluate_sheet_formula(formula: str, context: Dict[str, Any], default_val: float = 0.0) -> float:
     """
     Dynamically evaluates a Google Sheet formula in memory using provided product variables.
@@ -162,10 +215,14 @@ def calculate_pricing_metrics(prime_cost: float, current_sc_price: float, weight
 
     formulas = _CACHED_SHEET_FORMULAS
 
-    price_col = get_col_letter("price")
-    base_roi_col = get_col_letter("base_roi")
-    profit_col = get_col_letter("profit")
-    margin_col = get_col_letter("margin")
+    price_col = get_col_letter("price") or "N"
+    cost_col = get_col_letter("cost") or "R"
+    weight_col = get_col_letter("weight") or "M"
+    shipping_col = get_col_letter("shipping") or "Q"
+    landed_cost_col = get_col_letter("landed_cost") or "S"
+    profit_col = get_col_letter("profit") or "T"
+    base_roi_col = get_col_letter("base_roi") or "U"
+    margin_col = get_col_letter("margin") or "V"
 
     base_price_formula = formulas.get(f"{price_col}_base_price") or formulas.get("base_price_formula") or formulas.get(price_col, "")
     base_roi_formula = formulas.get(f"{base_roi_col}_base_roi") or formulas.get("base_roi_formula") or formulas.get(base_roi_col, "")
@@ -173,6 +230,11 @@ def calculate_pricing_metrics(prime_cost: float, current_sc_price: float, weight
     margin_formula = formulas.get(f"{margin_col}_margin") or formulas.get("margin_formula") or formulas.get(margin_col, "")
 
     eval_ctx = {
+        price_col: price,
+        cost_col: cost,
+        weight_col: weight_lbs,
+        shipping_col: shipping_cost,
+        landed_cost_col: total_cost,
         "price": price,
         "cost": cost,
         "shipping": shipping_cost,
@@ -184,14 +246,27 @@ def calculate_pricing_metrics(prime_cost: float, current_sc_price: float, weight
         "total_landed_cost": total_cost,
     }
 
+    # Evaluate multi-pass spreadsheet dependency graph in memory
+    evaluated_row = evaluate_universal_sheet_row(formulas, eval_ctx)
+
     # Evaluate profit from remembered sheet formula
-    if profit_formula:
+    if profit_col in evaluated_row and profit_col != price_col:
+        profit = evaluated_row[profit_col]
+    elif profit_formula:
         profit = evaluate_sheet_formula(profit_formula, eval_ctx, default_val=price - total_cost - (price * fee_pct))
     else:
         profit = price - total_cost - (price * fee_pct)
 
+    # Evaluate landed cost
+    if landed_cost_col in evaluated_row:
+        total_cost = evaluated_row[landed_cost_col]
+
     # Evaluate margin from remembered sheet formula
-    if margin_formula:
+    if margin_col in evaluated_row:
+        margin_pct = evaluated_row[margin_col]
+        if abs(margin_pct) < 1.0 and margin_pct != 0.0:
+            margin_pct *= 100.0
+    elif margin_formula:
         margin_pct = evaluate_sheet_formula(margin_formula, eval_ctx, default_val=(profit / price * 100.0) if price > 0 else 0.0)
         if abs(margin_pct) < 1.0 and margin_pct != 0.0:
             margin_pct *= 100.0
@@ -199,7 +274,10 @@ def calculate_pricing_metrics(prime_cost: float, current_sc_price: float, weight
         margin_pct = (profit / price * 100.0) if price > 0 else 0.0
 
     # Evaluate base ROI from remembered sheet formula
-    if base_roi_formula:
+    if base_roi_col in evaluated_row:
+        raw_roi = evaluated_row[base_roi_col]
+        roi_pct = raw_roi * 100.0 if abs(raw_roi) < 1.0 and raw_roi != 0.0 else raw_roi
+    elif base_roi_formula:
         raw_roi = evaluate_sheet_formula(base_roi_formula, eval_ctx, default_val=(profit / total_cost * 100.0) if total_cost > 0 else 0.0)
         roi_pct = raw_roi * 100.0 if abs(raw_roi) < 1.0 and raw_roi != 0.0 else raw_roi
     else:
@@ -250,15 +328,33 @@ def calculate_quantity_tier_roi(
 
     formulas = _CACHED_SHEET_FORMULAS
 
-    tier_roi_col = get_col_letter("roi")
-    profit_col = get_col_letter("profit")
-    margin_col = get_col_letter("margin")
+    qty_col = get_col_letter("temp_qty") or "X"
+    price_col = get_col_letter("temp_price") or "Y"
+    tier_ship_col = get_col_letter("tier_shipping") or "Z"
+    tier_wt_col = get_col_letter("tier_weight") or "AA"
+    tier_rev_col = get_col_letter("tier_revenue") or "AB"
+    tier_cost_col = get_col_letter("tier_cost") or "AD"
+    tier_tc_col = get_col_letter("tier_total_cost") or "AE"
+    tier_prof_col = get_col_letter("tier_profit") or "AF"
+    tier_off_col = get_col_letter("tier_pct_off") or "AG"
+    tier_roi_col = get_col_letter("roi") or "AH"
+    profit_col = get_col_letter("profit") or "AF"
+    margin_col = get_col_letter("margin") or "V"
 
     tier_roi_formula = formulas.get(f"{tier_roi_col}_tier_roi") or formulas.get("tier_roi_formula") or formulas.get(tier_roi_col, "")
     profit_formula = formulas.get(f"{profit_col}_profit") or formulas.get("profit_formula") or formulas.get(profit_col, "")
     margin_formula = formulas.get(f"{margin_col}_margin") or formulas.get("margin_formula") or formulas.get(margin_col, "")
 
     eval_ctx = {
+        qty_col: qty,
+        price_col: unit_price,
+        tier_ship_col: tier_shipping,
+        tier_wt_col: total_weight,
+        tier_cost_col: total_buy_cost,
+        tier_rev_col: total_revenue,
+        tier_tc_col: tier_total_landed_cost,
+        get_col_letter("price"): unit_price,
+        get_col_letter("cost"): unit_cost,
         "price": unit_price,
         "cost": unit_cost,
         "shipping": tier_shipping,
@@ -271,8 +367,18 @@ def calculate_quantity_tier_roi(
         "total_landed_cost": tier_total_landed_cost,
     }
 
+    # Evaluate multi-pass spreadsheet dependency graph in memory
+    evaluated_row = evaluate_universal_sheet_row(formulas, eval_ctx)
+
+    if tier_rev_col in evaluated_row:
+        total_revenue = evaluated_row[tier_rev_col]
+    if tier_tc_col in evaluated_row:
+        tier_total_landed_cost = evaluated_row[tier_tc_col]
+
     # Evaluate tier profit from remembered sheet formula
-    if profit_formula:
+    if tier_prof_col in evaluated_row:
+        tier_profit = evaluated_row[tier_prof_col]
+    elif profit_formula:
         tier_profit = evaluate_sheet_formula(profit_formula, eval_ctx, default_val=(total_revenue * (1.0 - fee_pct)) - tier_total_landed_cost)
     else:
         tier_profit = (total_revenue * (1.0 - fee_pct)) - tier_total_landed_cost
@@ -286,7 +392,10 @@ def calculate_quantity_tier_roi(
         tier_margin_pct = (tier_profit / total_revenue * 100.0) if total_revenue > 0 else 0.0
 
     # Evaluate tier ROI from remembered sheet formula
-    if tier_roi_formula:
+    if tier_roi_col in evaluated_row:
+        raw_tier_roi = evaluated_row[tier_roi_col]
+        tier_roi_pct = raw_tier_roi * 100.0 if abs(raw_tier_roi) < 1.0 and raw_tier_roi != 0.0 else raw_tier_roi
+    elif tier_roi_formula:
         raw_tier_roi = evaluate_sheet_formula(tier_roi_formula, eval_ctx, default_val=(tier_profit / tier_total_landed_cost * 100.0) if tier_total_landed_cost > 0 else 0.0)
         tier_roi_pct = raw_tier_roi * 100.0 if abs(raw_tier_roi) < 1.0 and raw_tier_roi != 0.0 else raw_tier_roi
     else:
