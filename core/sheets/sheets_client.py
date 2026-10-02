@@ -324,33 +324,20 @@ class SheetsClient:
     def fetch_sheet_formulas(self, sample_row: int = 4) -> Dict[str, str]:
         """
         Reads raw formula strings directly from Google Sheet row(s) using value_render_option="FORMULA".
-        Scans sample_row and candidate rows. If the API is not working perfectly or returns 'N/A' / blanks,
-        uses LLM (HuggingFace) to resolve, complete, and normalize the formulas to remember in memory
-        for all remaining products.
+        Universally discovers ANY formulas across ANY columns depending on the user's sheet.
+        If the API is not working perfectly or cells contain static values, uses LLM (Hugging Face)
+        to resolve and complete the formulas to remember in memory for all remaining products.
         """
-        formulas = {
-            "N_base_price": "",
-            "S_landed_cost": "",
-            "U_base_roi": "",
-            "AF_profit": "",
-            "AG_margin": "",
-            "AH_tier_roi": "",
-        }
+        formulas: Dict[str, str] = {}
 
-        price_col_idx = get_col_idx("price")
-        landed_cost_col_idx = get_col_idx("landed_cost") or (get_col_idx("cost") + 1)
-        base_roi_col_idx = get_col_idx("base_roi")
-        profit_col_idx = get_col_idx("profit")
-        margin_col_idx = get_col_idx("margin")
-        tier_roi_col_idx = get_col_idx("roi")
-
-        p_letter = index_to_col_letter(price_col_idx) or 'N'
-        c_letter = index_to_col_letter(get_col_idx("cost")) or 'R'
-        s_letter = index_to_col_letter(landed_cost_col_idx) or 'S'
-        u_letter = index_to_col_letter(base_roi_col_idx) or 'U'
-        af_letter = index_to_col_letter(profit_col_idx) or 'AF'
-        ag_letter = index_to_col_letter(margin_col_idx) or 'AG'
-        ah_letter = index_to_col_letter(tier_roi_col_idx) or 'AH'
+        # Resolve column letters dynamically from the user's active column mapping
+        p_letter = index_to_col_letter(get_col_idx("price"))
+        c_letter = index_to_col_letter(get_col_idx("cost"))
+        s_letter = index_to_col_letter(get_col_idx("landed_cost") or (get_col_idx("cost") + 1))
+        u_letter = index_to_col_letter(get_col_idx("base_roi"))
+        af_letter = index_to_col_letter(get_col_idx("profit"))
+        ag_letter = index_to_col_letter(get_col_idx("margin"))
+        ah_letter = index_to_col_letter(get_col_idx("roi"))
 
         target_roi_pct = getattr(settings, "TARGET_ROI", 2.0)
         referral_fee_pct = getattr(settings, "AMAZON_REFERRAL_FEE_PCT", 15.0)
@@ -374,38 +361,45 @@ class SheetsClient:
                     if not raw_formulas:
                         continue
 
-                    def _extract(c_idx: int) -> str:
-                        arr_i = c_idx - 1
-                        if 0 <= arr_i < len(raw_formulas):
-                            val = str(raw_formulas[arr_i]).strip()
-                            if val.startswith("="):
-                                return val
-                        return ""
+                    # Scan ALL columns dynamically for any formula (any cell starting with '=')
+                    for col_idx, raw_val in enumerate(raw_formulas, 1):
+                        val_str = str(raw_val).strip()
+                        if val_str.startswith("="):
+                            col_char = index_to_col_letter(col_idx)
+                            if col_char and col_char not in formulas:
+                                formulas[col_char] = val_str
+                                # Also record semantic roles if mapped to this column
+                                if col_char == p_letter:
+                                    formulas[f"{p_letter}_base_price"] = val_str
+                                    formulas["base_price_formula"] = val_str
+                                elif col_char == u_letter:
+                                    formulas[f"{u_letter}_base_roi"] = val_str
+                                    formulas["base_roi_formula"] = val_str
+                                elif col_char == s_letter:
+                                    formulas[f"{s_letter}_landed_cost"] = val_str
+                                    formulas["landed_cost_formula"] = val_str
+                                elif col_char == ah_letter:
+                                    formulas[f"{ah_letter}_tier_roi"] = val_str
+                                    formulas["tier_roi_formula"] = val_str
+                                elif col_char == af_letter:
+                                    formulas[f"{af_letter}_profit"] = val_str
+                                    formulas["profit_formula"] = val_str
+                                elif col_char == ag_letter:
+                                    formulas[f"{ag_letter}_margin"] = val_str
+                                    formulas["margin_formula"] = val_str
 
-                    if not formulas["N_base_price"]:
-                        formulas["N_base_price"] = _extract(price_col_idx)
-                    if not formulas["S_landed_cost"]:
-                        formulas["S_landed_cost"] = _extract(landed_cost_col_idx)
-                    if not formulas["U_base_roi"]:
-                        formulas["U_base_roi"] = _extract(base_roi_col_idx)
-                    if not formulas["AF_profit"]:
-                        formulas["AF_profit"] = _extract(profit_col_idx)
-                    if not formulas["AG_margin"]:
-                        formulas["AG_margin"] = _extract(margin_col_idx)
-                    if not formulas["AH_tier_roi"]:
-                        formulas["AH_tier_roi"] = _extract(tier_roi_col_idx)
-
-                    if all(formulas.values()):
+                    # If we found at least base_roi and tier_roi, break
+                    if (u_letter in formulas or "base_roi_formula" in formulas) and (ah_letter in formulas or "tier_roi_formula" in formulas):
                         break
                 except Exception as row_err:
                     logger.debug("Candidate row %s formula check skipped: %s", r, row_err)
         except Exception as exc:
             logger.warning("Could not read formula strings directly via API: %s", exc)
 
-        # If API is not working perfectly or any formula is missing/N/A: Use LLM to resolve formulas!
-        missing_formulas = [k for k, v in formulas.items() if not v]
-        if missing_formulas:
-            logger.info("API formula read missing keys (%s). Invoking LLM to get and store formulas in bot...", missing_formulas)
+        # If API is not working perfectly or essential formulas are missing: Use LLM to resolve formulas!
+        essential_missing = not formulas.get(f"{u_letter}_base_roi") and not formulas.get("base_roi_formula")
+        if essential_missing or not formulas:
+            logger.info("API formula read returned incomplete formulas. Invoking LLM to get and store formulas in bot...")
             try:
                 from core.ai.hf_helper import HuggingFaceAIHelper
                 hf = HuggingFaceAIHelper()
@@ -421,31 +415,54 @@ class SheetsClient:
             except Exception as llm_err:
                 logger.warning("LLM formula fallback encountered an issue: %s", llm_err)
 
-        # Standard mathematical formula fallbacks matching sheet structure if still unpopulated
-        if not formulas["N_base_price"]:
-            formulas["N_base_price"] = f"=({s_letter}{sample_row}*(1+{roi_decimal}))/(1-{fee_decimal})"
-        if not formulas["S_landed_cost"]:
-            formulas["S_landed_cost"] = f"={c_letter}{sample_row}+shipping"
-        if not formulas["U_base_roi"]:
-            formulas["U_base_roi"] = f"=({p_letter}{sample_row}*(1-{fee_decimal})-{s_letter}{sample_row})/{s_letter}{sample_row}"
-        if not formulas["AF_profit"]:
-            formulas["AF_profit"] = f"={p_letter}{sample_row}*(1-{fee_decimal})-{s_letter}{sample_row}"
-        if not formulas["AG_margin"]:
-            formulas["AG_margin"] = f"={af_letter}{sample_row}/{p_letter}{sample_row}"
-        if not formulas["AH_tier_roi"]:
-            formulas["AH_tier_roi"] = f"=(AC{sample_row}-AD{sample_row})/AC{sample_row}"
+        # Populate mathematical formula fallbacks matching user's active columns if still unpopulated
+        if not formulas.get(f"{p_letter}_base_price") and not formulas.get("base_price_formula"):
+            f_str = f"=({s_letter}{sample_row}*(1+{roi_decimal}))/(1-{fee_decimal})"
+            formulas[f"{p_letter}_base_price"] = f_str
+            formulas["base_price_formula"] = f_str
+            formulas[p_letter] = f_str
+
+        if not formulas.get(f"{s_letter}_landed_cost") and not formulas.get("landed_cost_formula"):
+            f_str = f"={c_letter}{sample_row}+shipping"
+            formulas[f"{s_letter}_landed_cost"] = f_str
+            formulas["landed_cost_formula"] = f_str
+            formulas[s_letter] = f_str
+
+        if not formulas.get(f"{u_letter}_base_roi") and not formulas.get("base_roi_formula"):
+            f_str = f"=({p_letter}{sample_row}*(1-{fee_decimal})-{s_letter}{sample_row})/{s_letter}{sample_row}"
+            formulas[f"{u_letter}_base_roi"] = f_str
+            formulas["base_roi_formula"] = f_str
+            formulas[u_letter] = f_str
+
+        if not formulas.get(f"{af_letter}_profit") and not formulas.get("profit_formula"):
+            f_str = f"={p_letter}{sample_row}*(1-{fee_decimal})-{s_letter}{sample_row}"
+            formulas[f"{af_letter}_profit"] = f_str
+            formulas["profit_formula"] = f_str
+            formulas[af_letter] = f_str
+
+        if not formulas.get(f"{ag_letter}_margin") and not formulas.get("margin_formula"):
+            f_str = f"={af_letter}{sample_row}/{p_letter}{sample_row}"
+            formulas[f"{ag_letter}_margin"] = f_str
+            formulas["margin_formula"] = f_str
+            formulas[ag_letter] = f_str
+
+        if not formulas.get(f"{ah_letter}_tier_roi") and not formulas.get("tier_roi_formula"):
+            f_str = f"=(AC{sample_row}-AD{sample_row})/AC{sample_row}"
+            formulas[f"{ah_letter}_tier_roi"] = f_str
+            formulas["tier_roi_formula"] = f_str
+            formulas[ah_letter] = f_str
 
         logger.info(
             "Direct Sheet Formulas read & remembered from starting row %s: "
             "Target Price (%s): '%s' | Landed Cost (%s): '%s' | Base ROI (%s): '%s' | Tier ROI (%s): '%s'",
             sample_row,
             p_letter,
-            formulas.get("N_base_price") or "N/A",
+            formulas.get(f"{p_letter}_base_price") or formulas.get(p_letter) or "N/A",
             s_letter,
-            formulas.get("S_landed_cost") or "N/A",
+            formulas.get(f"{s_letter}_landed_cost") or formulas.get(s_letter) or "N/A",
             u_letter,
-            formulas.get("U_base_roi") or "N/A",
+            formulas.get(f"{u_letter}_base_roi") or formulas.get(u_letter) or "N/A",
             ah_letter,
-            formulas.get("AH_tier_roi") or "N/A",
+            formulas.get(f"{ah_letter}_tier_roi") or formulas.get(ah_letter) or "N/A",
         )
         return formulas
