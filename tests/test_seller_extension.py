@@ -14,7 +14,7 @@ class FakeSellerBridge:
 
     def submit_update(
         self, sku, price, qty, tiers, preserve_existing_discounts=False,
-        update_price=True, remove_business_price=False,
+        update_price=True, remove_business_price=False, **kwargs
     ):
         self.calls.append(
             (

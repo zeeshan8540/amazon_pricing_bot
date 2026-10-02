@@ -62,7 +62,7 @@ class QuantityRunTests(unittest.TestCase):
             {"qty": 5, "roi_pct": -3.0},
             {"qty": 6, "roi_pct": -1.0},
         ], 2.0)
-        self.assertEqual(selected["qty"], 6)
+        self.assertIsNone(selected)
 
     def test_mega_candidate_moves_to_first_profitable_quantity(self):
         selected = choose_profitable_candidate([

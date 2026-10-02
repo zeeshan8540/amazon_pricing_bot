@@ -275,29 +275,30 @@ def run_seller_only(worklist, sheets_client, sheets_writer, dry_run=False):
                 if len(eligible) >= 5:
                     break
 
-            if not eligible:
-                logger.error(
-                    "Seller-only row %s was not sent: AI:BB has no required "
-                    "quantity discounts to apply.",
-                    row_idx,
-                )
-                failed = True
-                continue
-
-            logger.info(
-                "Seller-only row %s: keeping Standard Price at $%.2f and "
-                "replacing old discounts with %s sheet discount(s) on %s.",
-                row_idx,
-                current_price,
-                len(eligible),
-                asin,
-            )
             unit_cost_val = float(row.get("cost") or row.get("source_cost") or row.get("prime_cost") or 0.0)
             weight_val = float(row.get("weight_lbs") or row.get("weight") or 0.0)
+
+            if not eligible:
+                logger.info(
+                    "Seller-only row %s: no required sheet discounts; opening Seller Central "
+                    "to audit existing Business Price and discounts against 2%% floor ROI on %s.",
+                    row_idx,
+                    asin,
+                )
+            else:
+                logger.info(
+                    "Seller-only row %s: keeping Standard Price at $%.2f and "
+                    "replacing old discounts with %s sheet discount(s) on %s.",
+                    row_idx,
+                    current_price,
+                    len(eligible),
+                    asin,
+                )
             result = updater.update_listing(
                 asin,
                 current_price,
                 tiers_to_apply=eligible,
+                update_price=False,
                 unit_cost=unit_cost_val,
                 weight_lbs=weight_val,
             )
@@ -1690,8 +1691,10 @@ def main():
                                     qty=seller_inventory_qty if combined_seller_update else None,
                                     driver=sc_driver,
                                     tiers_to_apply=b2b_results,
+                                    update_price=(decision == "UPDATE"),
                                     unit_cost=unit_cost,
                                     weight_lbs=weight,
+                                    target_roi=getattr(settings, "TARGET_ROI", 2.0),
                                 )
                         if combined_seller_update:
                             output_data["seller_central_qty_after"] = update_res.get(
@@ -1913,6 +1916,7 @@ def main():
                                     update_price=True,
                                     unit_cost=unit_cost,
                                     weight_lbs=weight,
+                                    target_roi=getattr(settings, "TARGET_ROI", 2.0),
                                 )
                                 if up_res.get("status") == "SUCCESS":
                                     output_data["update_status"] = "UPDATED"

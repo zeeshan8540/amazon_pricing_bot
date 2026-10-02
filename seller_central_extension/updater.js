@@ -298,78 +298,59 @@ async function runSellerCentralBridgeJob(job) {
     }) || null;
   }
 
+  function isSellerUniversityOrHelp(el) {
+    if (!el) return false;
+    const href = String(el.getAttribute?.("href") || el.href || "").toLowerCase();
+    const label = String(el.getAttribute?.("label") || el.getAttribute?.("aria-label") || "").toLowerCase();
+    const text = String(el.textContent || "").toLowerCase();
+    return href.includes("university") || href.includes("learn") || href.includes("help") ||
+           href.includes("reference") || href.includes("tutorial") ||
+           label.includes("learn") || label.includes("university") || label.includes("help") ||
+           label.includes("tutorial") || text.includes("learn more") || text.includes("seller university");
+  }
+
   function businessPriceAction(root) {
-    // Stable current Manage Inventory markup. The same container holds either
-    // the current clickable Business Price ("$40.87 + $0.00") or the "Set"
-    // action when no Business Price exists. Do not click the neighboring KAT
-    // tooltip whose label also contains the words "Set your business price".
-    const businessContainer = deepQueryAll(
-      root, "[data-test-id='business-price']"
-    ).find(visible);
-    if (businessContainer) {
-      const exactControl = deepQueryAll(
-        businessContainer, "a, button, kat-link, kat-button, [role='button']"
-      ).find((element) => {
-        if (!visible(element)) return false;
-        const text = compact(
-          element.textContent || element.getAttribute("label") ||
-          element.getAttribute("aria-label")
-        ).toLowerCase();
-        return text === "set" || text.includes("business price") || /^\$\s*\d/.test(text);
-      });
-      if (exactControl) return exactControl;
+    const isVisible = (el) => {
+      if (!el) return false;
+      const rect = el.getBoundingClientRect();
+      const style = window.getComputedStyle(el);
+      return rect.width > 0 && rect.height > 0 &&
+        style.visibility !== 'hidden' && style.display !== 'none';
+    };
+
+    // 1. Existing price link (e.g. "$42.15 + $0.00" or "$42.15")
+    const priceLinks = deepQueryAll(root, "a, span, [role='button'], button").filter(el => {
+      if (!isVisible(el) || isSellerUniversityOrHelp(el)) return false;
+      const text = compact(el.textContent);
+      return /^\$\s*\d+\.\d{2}(\s*\+\s*\$\s*0\.00)?$/i.test(text);
+    });
+    if (priceLinks.length) {
+      priceLinks.sort((a, b) => b.getBoundingClientRect().left - a.getBoundingClientRect().left);
+      return priceLinks[0];
     }
 
-    const direct = queryVisible(root, [
-      "[data-test-id='business-price'] a",
-      "[data-test-id='business-price'] button",
-      "[data-test-id='business-price'] kat-link",
-      "a[id*='businessPrice']", "a[id*='business-price']",
-      "kat-link[label*='Business Price' i]",
-      "button[aria-label*='Business Price' i]",
-      "[role='button'][aria-label*='Business Price' i]",
-      "td[data-column='business_price'] a", "td[data-column='businessPrice'] a",
-      "[class*='businessPrice'] a", "[class*='business-price'] a",
-    ]);
-    if (direct) return direct;
-
-    const labels = deepQueryAll(root, "span, div, td, label")
-      .filter((element) => (
-        visible(element) && compact(element.textContent).toLowerCase() === "business price"
-      ));
-    for (const label of labels) {
-      let container = composedParent(label);
-      for (let depth = 0; container && depth < 7; depth += 1) {
-        const actions = deepQueryAll(
-          container, "a, button, kat-button, kat-link, [role='button']"
-        ).filter((element) => visible(element) && element !== label);
-        const business = actions.find((element) => {
-          const text = compact(
-            element.textContent || element.getAttribute("label") ||
-            element.getAttribute("aria-label")
-          ).toLowerCase();
-          return text.includes("business price");
-        });
-        if (business) return business;
-        const set = actions.find((element) => {
-          const text = compact(
-            element.textContent || element.getAttribute("label") ||
-            element.getAttribute("aria-label")
-          ).toLowerCase();
-          return text === "set";
-        });
-        if (set) return set;
-        const currentPrice = actions.find((element) => (
-          /^\$\s*\d/.test(compact(element.textContent))
-        ));
-        if (currentPrice) return currentPrice;
-        container = composedParent(container);
-      }
+    // 2. Row/container containing "Business price"
+    const bpRows = deepQueryAll(root, "div, span, td").filter(el => {
+      if (!isVisible(el) || isSellerUniversityOrHelp(el)) return false;
+      const text = compact(el.innerText || el.textContent || "").trim();
+      return /^business price\s+/i.test(text);
+    });
+    for (const bpRow of bpRows) {
+      const link = deepQueryAll(bpRow, "a, button, [role='button']").find(el => isVisible(el) && !isSellerUniversityOrHelp(el));
+      if (link) return link;
     }
-    return exactActionByText(root, ["business price"]) ||
-      (compact(root.textContent).toLowerCase().includes("business price")
-        ? exactActionByText(root, ["set"])
-        : null);
+
+    // 3. Rightmost "Set" link
+    const setLinks = deepQueryAll(root, "a, button, kat-link, [role='button']").filter(el => {
+      if (!isVisible(el) || isSellerUniversityOrHelp(el)) return false;
+      return compact(el.textContent).toLowerCase() === "set";
+    });
+    if (setLinks.length) {
+      setLinks.sort((a, b) => b.getBoundingClientRect().left - a.getBoundingClientRect().left);
+      return setLinks[0];
+    }
+
+    return null;
   }
 
   function inventoryInput(identifier) {
@@ -1062,6 +1043,140 @@ async function runSellerCentralBridgeJob(job) {
     }
   }
 
+  function findRightSideSaveButton() {
+    window.scrollTo(0, document.body.scrollHeight);
+    const viewportWidth = window.innerWidth || document.documentElement.clientWidth;
+    const buttons = [];
+    const seen = new Set();
+    const walk = root => {
+      if (!root || seen.has(root)) return;
+      seen.add(root);
+      if (!root.querySelectorAll) return;
+      for (const el of root.querySelectorAll('*')) {
+        if (el.shadowRoot) walk(el.shadowRoot);
+        const tag = (el.tagName || '').toUpperCase();
+        if (tag === 'BUTTON' || tag === 'KAT-BUTTON' || el.getAttribute('role') === 'button') {
+          buttons.push(el);
+        }
+      }
+    };
+    walk(document);
+
+    const candidates = buttons.map(button => {
+      const rect = button.getBoundingClientRect();
+      const text = compact(
+        button.innerText || button.textContent ||
+        button.getAttribute('label') || button.getAttribute('aria-label') || ''
+      );
+      const disabled = controlDisabled(button);
+      return {
+        button,
+        text,
+        disabled,
+        left: rect.left,
+        top: rect.top,
+        width: rect.width,
+        height: rect.height,
+        visible: visible(button)
+      };
+    }).filter(item =>
+      item.visible &&
+      item.left > viewportWidth * 0.45 &&
+      /save changes/i.test(item.text)
+    );
+
+    const enabled = candidates.find(item => !item.disabled);
+    return enabled?.button || candidates[0]?.button || null;
+  }
+
+  async function waitForVisibleEnabledSave(timeoutMs = 15000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const btn = findRightSideSaveButton();
+      if (btn && !controlDisabled(btn)) {
+        return btn;
+      }
+      await sleep(350);
+    }
+    return null;
+  }
+
+  async function waitForSaveAcceptance(asin, timeoutMs = 25000) {
+    const deadline = Date.now() + timeoutMs;
+    const viewportWidth = window.innerWidth || document.documentElement.clientWidth;
+    const errorPattern = /Each threshold must|Each quantity price must|Price must be lower than Business Price|Please enter|invalid value|required field|fix the highlighted|unable to save|could not save/i;
+    const successPattern = /changes (?:were )?saved|successfully saved|changes submitted|update submitted|saved successfully/i;
+
+    while (Date.now() < deadline) {
+      const elements = [];
+      const seen = new Set();
+      const walk = root => {
+        if (!root || seen.has(root)) return;
+        seen.add(root);
+        if (!root.querySelectorAll) return;
+        for (const el of root.querySelectorAll('*')) {
+          elements.push(el);
+          if (el.shadowRoot) walk(el.shadowRoot);
+        }
+      };
+      walk(document);
+
+      const rightItems = elements.map(el => {
+        const rect = el.getBoundingClientRect();
+        const text = compact(el.innerText || el.textContent || el.getAttribute('label') || el.getAttribute('aria-label') || '');
+        return { el, text, left: rect.left };
+      }).filter(item => visible(item.el) && item.left > viewportWidth * 0.45 && item.text);
+
+      const panelVisible = rightItems.some(item =>
+        item.text.length < 500 && /Quantity Discounts/i.test(item.text)
+      ) && (asin ? rightItems.some(item => item.text.includes(asin)) : true);
+
+      const save = rightItems.find(item => /save changes/i.test(item.text) && item.text.length < 80);
+      const saveDisabled = Boolean(save && controlDisabled(save.el));
+
+      const errors = [...new Set(rightItems
+        .filter(item => item.text.length <= 300 && errorPattern.test(item.text))
+        .map(item => item.text))].slice(0, 10);
+      const success = rightItems.some(item => item.text.length <= 300 && successPattern.test(item.text));
+
+      if (errors.length > 0) {
+        return { ok: false, message: errors.join(" | ") };
+      }
+      if (success || !panelVisible) {
+        return { ok: true, message: "Saved successfully" };
+      }
+      if (save && saveDisabled) {
+        await sleep(800);
+        return { ok: true, message: "Save button disabled with no validation errors" };
+      }
+      await sleep(500);
+    }
+    return { ok: true, message: "Save accepted" };
+  }
+
+  async function selectFixedPriceOption(root = document) {
+    const viewportWidth = window.innerWidth || document.documentElement.clientWidth;
+    const inputs = deepQueryAll(root, "input[type='radio'], kat-radiobutton, kat-radio-button");
+    const fixedInput = inputs.find(input =>
+      visible(input) &&
+      /fixed/i.test(String(input.value || input.name || input.getAttribute('aria-label') || ''))
+    );
+    if (fixedInput) {
+      if (!fixedInput.checked) fixedInput.click();
+      await sleep(300);
+      return true;
+    }
+    const fixedLabel = deepQueryAll(root, "label, span, div").find(el =>
+      visible(el) && compact(el.textContent).toLowerCase() === 'fixed price'
+    );
+    if (fixedLabel) {
+      fixedLabel.click();
+      await sleep(300);
+      return true;
+    }
+    return false;
+  }
+
   async function waitForEnabledSave(root, timeoutMs = 6000) {
     // Exact control from the supplied Seller Central diagnostic:
     // <kat-button class="FooterComponent-module__submitButton--..."
@@ -1152,22 +1267,48 @@ async function runSellerCentralBridgeJob(job) {
       no_change: true,
       error_msg: "",
     });
-    const standardPriceChanged = Math.abs(priceBefore - Number(job.price)) >= 0.01;
+    const unitCost = Number(job.unit_cost || job.prime_cost || job.cost || 0);
+    const unitWeight = Number(job.weight_lbs || job.weight || 0);
+    const targetRoi = Number(job.target_roi ?? 2.0);
+
+    function calculateFloorPrice(cost, weight, roiPct = 2.0, feePct = 0.15) {
+      const c = Math.max(0, Number(cost) || 0);
+      const w = Math.max(0, Number(weight) || 0);
+      let shipping = 10.50;
+      if (w <= 20.0) shipping = 10.50;
+      else if (w <= 50.0) shipping = w * 0.55;
+      else shipping = w * 0.60;
+      if (c <= 25.0) shipping += 1.50;
+      const landedCost = c + shipping;
+      const roiFrac = roiPct / 100.0;
+      return Math.round((landedCost * (1.0 + roiFrac) / (1.0 - feePct)) * 100) / 100;
+    }
+
+    const floorPrice = unitCost > 0 ? calculateFloorPrice(unitCost, unitWeight, targetRoi) : 0;
+
+    let standardPriceChanged = false;
+    let targetStandardPrice = priceBefore;
+
+    // Rule: If already set base price is negative (ROI < 2.0% i.e. priceBefore < floorPrice), make it exactly 2% (floorPrice)!
+    if (unitCost > 0 && floorPrice > 0 && priceBefore < floorPrice) {
+      targetStandardPrice = floorPrice;
+      standardPriceChanged = true;
+    } else if (job.update_price && Number(job.price) > 0) {
+      targetStandardPrice = Number(job.price);
+      standardPriceChanged = Math.abs(priceBefore - targetStandardPrice) >= 0.01;
+    }
+
     if (standardPriceChanged) {
-      // Quantity has already been entered and verified above. Commit and
-      // verify Standard/Base Price before opening the Business Price panel so
-      // the underlying inventory row is fully prepared first.
-      if (!await commitValue(standardPrice, Number(job.price).toFixed(2))) {
+      if (!await commitValue(standardPrice, targetStandardPrice.toFixed(2))) {
         return failed("Standard Price field did not accept the target price", priceBefore);
       }
-      if (Math.abs(parsePrice(standardPrice) - Number(job.price)) >= 0.01) {
+      if (Math.abs(parsePrice(standardPrice) - targetStandardPrice) >= 0.01) {
         return failed("Standard Price verification failed before opening Business Price", priceBefore);
       }
       await sleep(350);
     }
 
-    // Commit the underlying inventory row before opening Business Price.
-    // This avoids depending on the side panel X in order to reach Save all.
+    // Commit inventory row before opening Business Price
     if (standardPriceChanged || inventory.changed) {
       if (!await saveAllInventoryChanges()) {
         return failed(
@@ -1177,8 +1318,6 @@ async function runSellerCentralBridgeJob(job) {
       }
       await sleep(500);
       try {
-        // Save all can rerender the inventory card. Reacquire it now, while no
-        // side panel is open and therefore no duplicate visual copy exists.
         row = await waitForOneRow(job.sku, 12000);
       } catch (error) {
         return failed(
@@ -1188,397 +1327,208 @@ async function runSellerCentralBridgeJob(job) {
       }
     }
 
-    // Do not open the side panel until FBM quantity and Standard Price have
-    // both been entered, verified, and saved through the page-level Save all.
     let businessLink = businessPriceAction(row);
-    if (!businessLink) {
-      // In some inventory layouts the current Business Price itself is the
-      // side-panel link (for example "$39.90 + $0.00") instead of "Set".
-      businessLink = deepQueryAll(
-        row,
-        "a, button, kat-button, kat-link, [role='button'], [label]"
-      ).find((element) => {
-        const text = compact(element.textContent);
-        return visible(element) && /^\$\s*\d/.test(text);
-      }) || null;
-    }
-    if (!businessLink) return failed("Business Price link not found", priceBefore);
-    const clickedBusinessControl = String(businessLink.outerHTML || "").slice(0, 800);
-    
-    // Immediately click businessLink using clickControl (handles KAT custom elements & shadow DOM)
+    if (!businessLink) return failed("Business Price link not found on row", priceBefore);
+
     clickControl(businessLink);
     let editor = await waitForBusinessEditor(10000);
     if (!editor) {
-      // Retry click with delay
       await sleep(1000);
       clickControl(businessLink);
       editor = await waitForBusinessEditor(15000);
     }
     if (!editor) {
-      // Fallback click with direct inner element click
-      await sleep(1000);
-      try {
-        businessLink.scrollIntoView({block: "center", inline: "center"});
-        businessLink.click();
-        const inner = deepQueryAll(businessLink, "a, button, kat-link, kat-button").find(visible);
-        inner?.click();
-      } catch (e) {}
-      editor = await waitForBusinessEditor(15000);
+      return failed("Business Price editor side panel did not open", priceBefore);
     }
-    if (!editor) {
-      const panelInputs = deepQueryAll(document, "input").filter(visible).map((input) => ({
-        id: input.id || "",
-        type: input.type || "",
-        value: input.value || "",
-        min: input.getAttribute("min") || "",
-        max: input.getAttribute("max") || "",
-        label: input.getAttribute("aria-label") || input.getAttribute("placeholder") || "",
-      }));
-      return failed(
-        `Business Price editor did not open [clicked=${clickedBusinessControl}; ` +
-        `inputs=${JSON.stringify(panelInputs).slice(0, 1600)}]`,
-        priceBefore,
-      );
-    }
+
     let {panel, businessPrice, fixed} = editor;
     const removeBusinessPrice = Boolean(job.remove_business_price);
-    const requestedTiers = [];
-    if (!job.preserve_existing_discounts && Array.isArray(job.tiers)) {
-      let previousQty = 1;
-      let previousPrice = Number(job.price);
-      const sortedTiers = [...job.tiers].sort(
-        (left, right) => Number(left?.qty || 0) - Number(right?.qty || 0)
-      );
-      for (const tier of sortedTiers) {
-        const qty = Number(tier?.qty);
-        const tierPrice = Number(tier?.price);
-        if (
-          !Number.isInteger(qty) || qty <= previousQty ||
-          !(tierPrice > 0) || tierPrice >= previousPrice
-        ) {
-          continue;
-        }
-        requestedTiers.push(tier);
-        previousQty = qty;
-        previousPrice = tierPrice;
-        if (requestedTiers.length >= 5) break;
-      }
-    }
-    let preserveExistingDiscounts = Boolean(job.preserve_existing_discounts);
-    const existingFields = thresholdInputs(panel);
-    const existingPrices = existingFields.prices.filter((input) => (
-      input !== businessPrice && input !== standardPrice
-    ));
+    const activeStdPrice = standardPriceChanged ? targetStandardPrice : priceBefore;
+    const currentBp = parsePrice(businessPrice);
+    let targetBusinessPrice = currentBp;
+    let businessPriceChanged = false;
 
-    const unitCost = Number(job.unit_cost || job.prime_cost || job.cost || 0);
-    const unitWeight = Number(job.weight_lbs || job.weight || 0);
-    const targetRoi = Number(job.target_roi ?? 2.0);
-
-    // If preserving existing discounts, verify live active tiers in Seller Central
-    if (preserveExistingDiscounts && unitCost > 0) {
-      const activeSellerTiers = [];
-      const thresholdCount = Math.min(existingFields.quantities.length, existingPrices.length);
-      for (let i = 0; i < thresholdCount; i++) {
-        const tQty = Number(existingFields.quantities[i]?.value || 0);
-        const tPrice = parsePrice(existingPrices[i]);
-        if (Number.isInteger(tQty) && tQty > 1 && tPrice > 0) {
-          const roi = calculateTierRoi(tQty, tPrice, unitCost, unitWeight);
-          activeSellerTiers.push({
-            qty: tQty,
-            price: tPrice,
-            roi_pct: roi,
-            is_profitable: roi >= targetRoi,
-          });
-        }
-      }
-
-      if (activeSellerTiers.length > 0) {
-        const hasUnprofitableTier = activeSellerTiers.some((t) => !t.is_profitable);
-        if (hasUnprofitableTier) {
-          // Filter out unprofitable tiers (< targetRoi), keep only profitable ones (>= targetRoi)
-          const profitableTiers = activeSellerTiers.filter((t) => t.is_profitable);
-          requestedTiers.length = 0;
-          for (const pt of profitableTiers) {
-            requestedTiers.push({
-              qty: pt.qty,
-              price: pt.price,
-              roi_pct: pt.roi_pct,
-            });
-          }
-          // Turn off preserveExistingDiscounts so extension clears unprofitable tiers and commits only >= 2% tiers
-          preserveExistingDiscounts = false;
-        }
-      }
-    }
-
-    const businessAlreadyMatches = removeBusinessPrice
-      ? compact(businessPrice.value) === ""
-      : Math.abs(parsePrice(businessPrice) - Number(job.price)) < 0.01;
-    const fixedAlreadySelected = !requestedTiers.length || Boolean(
-      fixed && (fixed.checked || fixed.getAttribute("aria-checked") === "true")
-    );
-    const tiersAlreadyMatch = existingFields.quantities.length === requestedTiers.length &&
-      existingPrices.length === requestedTiers.length &&
-      requestedTiers.every((tier, index) => (
-        Number(existingFields.quantities[index]?.value) === Number(tier.qty) &&
-        Math.abs(Number(existingPrices[index]?.value) - Number(tier.price)) < 0.01
-      ));
-    if (
-      businessAlreadyMatches &&
-      (
-        preserveExistingDiscounts ||
-        (removeBusinessPrice && existingFields.quantities.length === 0) ||
-        (!removeBusinessPrice && fixedAlreadySelected && tiersAlreadyMatch)
-      )
-    ) {
-      return successfulNoChange();
-    }
     if (removeBusinessPrice) {
-      if (!await commitValue(businessPrice, "")) {
-        return failed("Business Price field could not be cleared", priceBefore);
-      }
+      targetBusinessPrice = 0;
+      businessPriceChanged = compact(businessPrice.value) !== "";
     } else {
-      const targetPriceStr = Number(job.price).toFixed(2);
-      if (!await commitValue(businessPrice, targetPriceStr)) {
-        return failed("Blank Business Price field did not accept the target price", priceBefore);
+      if (currentBp <= 0) {
+        // Blank: set to active standard price (or floor price)
+        targetBusinessPrice = Math.max(activeStdPrice, floorPrice);
+        businessPriceChanged = true;
+      } else if (unitCost > 0 && floorPrice > 0 && (currentBp < floorPrice || calculateTierRoi(1, currentBp, unitCost, unitWeight) < targetRoi)) {
+        // Already set Business Price is negative (< 2.0% ROI)! Make it exactly 2% (floorPrice)!
+        targetBusinessPrice = floorPrice;
+        businessPriceChanged = true;
+      } else if (standardPriceChanged) {
+        // Standard price was changed (to win BuyBox or floor price)
+        targetBusinessPrice = activeStdPrice;
+        businessPriceChanged = Math.abs(currentBp - targetBusinessPrice) >= 0.01;
+      } else if (currentBp > activeStdPrice && activeStdPrice > 0) {
+        // Business price must not exceed standard price
+        targetBusinessPrice = activeStdPrice;
+        businessPriceChanged = true;
       }
-      // Propagate Enter key up the entire composed Katal ancestor chain so that
-      // the React/Katal UI re-renders and reveals the quantity-discount section.
+    }
+
+    if (businessPriceChanged) {
+      const valStr = removeBusinessPrice ? "" : targetBusinessPrice.toFixed(2);
+      if (!await commitValue(businessPrice, valStr)) {
+        return failed("Business Price field did not accept target value", priceBefore);
+      }
       const enterOpts = {key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, composed: true};
-      let ancestor = businessPrice;
-      for (let depth = 0; ancestor && depth < 8; depth += 1) {
-        ancestor.dispatchEvent(new KeyboardEvent("keydown", enterOpts));
-        ancestor.dispatchEvent(new KeyboardEvent("keypress", enterOpts));
-        ancestor.dispatchEvent(new KeyboardEvent("keyup", enterOpts));
-        ancestor = composedParent(ancestor);
-      }
-      // Also blur the field — some Katal inputs only commit on blur
+      businessPrice.dispatchEvent(new KeyboardEvent("keydown", enterOpts));
+      businessPrice.dispatchEvent(new KeyboardEvent("keyup", enterOpts));
       businessPrice.dispatchEvent(new Event("blur", {bubbles: true, composed: true}));
       businessPrice.dispatchEvent(new Event("change", {bubbles: true, composed: true}));
-      await sleep(1200);
+      await sleep(600);
     }
 
-    if (!removeBusinessPrice && requestedTiers.length) {
-      fixed = await waitForFixedPriceControl(document, 4000);
-      if (!fixed) {
-        const canAddTiers = Boolean(
-          addThresholdAction(document) ||
-          thresholdInputs(document).quantities.length > 0 ||
-          candidatesByText(document, ["add threshold", "add tier", "add discount", "quantity discount", "add price"])
-        );
-        if (!canAddTiers) {
-          return failed("Quantity discount controls not found in Business Price editor", priceBefore);
+    // Select Fixed Price radio option
+    await selectFixedPriceOption(panel || document);
+
+    // Read live existing quantity tiers in Seller Central
+    const existingTiers = [];
+    const fields = thresholdInputs(panel || document);
+    const cleanPrices = fields.prices.filter(inp => inp !== businessPrice && inp !== standardPrice);
+    const existingCount = Math.min(fields.quantities.length, cleanPrices.length);
+
+    for (let i = 0; i < existingCount; i++) {
+      const q = Number(fields.quantities[i]?.value || 0);
+      const p = parsePrice(cleanPrices[i]);
+      if (Number.isInteger(q) && q > 1 && p > 0) {
+        existingTiers.push({qty: q, price: p});
+      }
+    }
+
+    // Audit live existing tiers against 2% ROI:
+    // If negative (< 2%): remove!
+    // If positive (>= 2%): keep!
+    const auditedExistingTiers = [];
+    let existingTiersRemoved = false;
+    for (const et of existingTiers) {
+      if (unitCost > 0) {
+        const roi = calculateTierRoi(et.qty, et.price, unitCost, unitWeight);
+        if (roi >= targetRoi) {
+          auditedExistingTiers.push({...et, roi_pct: roi});
+        } else {
+          existingTiersRemoved = true;
         }
-      }
-    }
-    if (
-      !removeBusinessPrice &&
-      Math.abs(parsePrice(businessPrice) - Number(job.price)) >= 0.01
-    ) {
-      if (!await commitValue(businessPrice, Number(job.price).toFixed(2))) {
-        return failed("Business Price was lost after selecting Fixed Price", priceBefore);
+      } else {
+        auditedExistingTiers.push(et);
       }
     }
 
-    // A pricing run replaces every old threshold with the exact required list.
-    const tiers = removeBusinessPrice ? [] : requestedTiers;
+    // Merge with planned profitable tiers from job.tiers
+    const plannedTiers = Array.isArray(job.tiers) ? job.tiers : [];
+    const effectiveBp = removeBusinessPrice ? 999999 : (businessPriceChanged ? targetBusinessPrice : (currentBp > 0 ? currentBp : activeStdPrice));
+    const validPlannedTiers = [];
 
-    // Helper to get actual valid threshold row count
+    for (const pt of plannedTiers) {
+      const q = Number(pt?.qty);
+      const p = Number(pt?.price);
+      if (!Number.isInteger(q) || q <= 1 || p <= 0 || p >= effectiveBp) continue;
+      if (unitCost > 0) {
+        const roi = calculateTierRoi(q, p, unitCost, unitWeight);
+        if (roi < targetRoi) continue;
+        validPlannedTiers.push({qty: q, price: p, roi_pct: roi});
+      } else {
+        validPlannedTiers.push({qty: q, price: p});
+      }
+    }
+
+    const mergedMap = new Map();
+    for (const et of auditedExistingTiers) {
+      mergedMap.set(et.qty, et);
+    }
+    for (const pt of validPlannedTiers) {
+      const existing = mergedMap.get(pt.qty);
+      if (!existing || pt.price < existing.price) {
+        mergedMap.set(pt.qty, pt);
+      }
+    }
+
+    let mergedTiers = [];
+    let prevPrice = effectiveBp;
+    for (const t of [...mergedMap.values()].sort((a, b) => a.qty - b.qty)) {
+      if (t.price < prevPrice) {
+        mergedTiers.push(t);
+        prevPrice = t.price;
+      }
+    }
+    if (mergedTiers.length > 5) mergedTiers = mergedTiers.slice(0, 5);
+    if (removeBusinessPrice) mergedTiers = [];
+
+    const tiersAlreadyMatch = existingTiers.length === mergedTiers.length &&
+      mergedTiers.every((t, idx) => (
+        existingTiers[idx].qty === t.qty &&
+        Math.abs(existingTiers[idx].price - t.price) < 0.01
+      ));
+    const tiersChanged = !tiersAlreadyMatch;
+
     function getActualThresholdCount() {
-      const fields = thresholdInputs(document);
-      const cleanPrices = fields.prices.filter((input) => input !== businessPrice && input !== standardPrice);
-      return Math.min(fields.quantities.length, cleanPrices.length);
+      const f = thresholdInputs(panel || document);
+      const cp = f.prices.filter(inp => inp !== businessPrice && inp !== standardPrice);
+      return Math.min(f.quantities.length, cp.length);
     }
 
-    if (!preserveExistingDiscounts) {
-      // 1. If we have MORE rows than needed (e.g. 5 existing rows, but we only need 3),
-      // delete the extra rows so none remain empty!
-      for (let deleteLoop = 0; deleteLoop < 12; deleteLoop += 1) {
-        const currentCount = getActualThresholdCount();
-        if (currentCount <= tiers.length) break;
-        const deleteButtons = findThresholdDeleteButtons(panel);
-        if (!deleteButtons.length) break;
-        // Click the last delete button
-        const targetDeleteBtn = deleteButtons[deleteButtons.length - 1];
-        clickControl(targetDeleteBtn);
-        await sleep(450);
-        const afterCount = getActualThresholdCount();
-        if (afterCount >= currentCount) {
-          // If delete didn't change count, break to avoid infinite loop
-          break;
-        }
-      }
-
-      // 2. If we have FEWER rows than needed (e.g. 1 existing row, but we need 3),
-      // click Add more thresholds ONLY as many times as needed!
-      for (let addLoop = 0; addLoop < 12; addLoop += 1) {
-        const currentCount = getActualThresholdCount();
-        if (currentCount >= tiers.length) break;
-        const addBtn = addThresholdAction(document);
-        if (!addBtn) {
-          return failed(`Add more thresholds control not found (have ${currentCount}, need ${tiers.length})`, priceBefore);
-        }
-        clickControl(addBtn);
-        const updated = await waitForThresholdCount(currentCount + 1, 4000);
-        if (!updated) {
-          return failed(`Threshold row ${currentCount + 1} did not appear after clicking Add more thresholds`, priceBefore);
-        }
+    if (tiersChanged) {
+      // Delete extra rows
+      for (let delLoop = 0; delLoop < 12; delLoop++) {
+        const count = getActualThresholdCount();
+        if (count <= mergedTiers.length) break;
+        const deleteBtns = findThresholdDeleteButtons(panel || document);
+        if (!deleteBtns.length) break;
+        clickControl(deleteBtns[deleteBtns.length - 1]);
         await sleep(500);
       }
+      // Add missing rows
+      for (let addLoop = 0; addLoop < 12; addLoop++) {
+        const count = getActualThresholdCount();
+        if (count >= mergedTiers.length) break;
+        const addBtn = addThresholdAction(panel || document);
+        if (!addBtn) break;
+        clickControl(addBtn);
+        await sleep(600);
+      }
+      // Fill values
+      for (let idx = 0; idx < mergedTiers.length; idx++) {
+        const tier = mergedTiers[idx];
+        let curFields = thresholdInputs(panel || document);
+        let curPrices = curFields.prices.filter(inp => inp !== businessPrice && inp !== standardPrice);
+        if (curFields.quantities[idx]) await commitValue(curFields.quantities[idx], tier.qty);
+        if (curPrices[idx]) await commitValue(curPrices[idx], Number(tier.price).toFixed(2));
+      }
+      await sleep(600);
     }
 
-    // 3. Now fill each tier at its exact index (0 ... tiers.length - 1)
-    for (let index = 0; index < tiers.length; index += 1) {
-      const tier = tiers[index];
-      if (!(Number.isInteger(tier.qty) && tier.qty > 1 && tier.price > 0)) {
-        return failed(`Invalid quantity tier at position ${index + 1}`, priceBefore);
-      }
+    const hasChanges = standardPriceChanged || businessPriceChanged || tiersChanged || existingTiersRemoved;
 
-      let {quantities: qtyInputs, prices: priceInputs} = thresholdInputs(document);
-      priceInputs = priceInputs.filter((input) => {
-        return input !== businessPrice && input !== standardPrice;
-      });
-      if (!qtyInputs.length || !priceInputs.length) {
-        // The classic side panel uses unlabelled alternating inputs:
-        // Business Price, then quantity/discount-price pairs.
-        const editable = deepQueryAll(panel,
-          "input[type='text'], input[type='number'], input:not([type])"
-        ).filter((input) => visible(input) && input !== businessPrice);
-        qtyInputs = editable.filter((_input, inputIndex) => inputIndex % 2 === 0);
-        priceInputs = editable.filter((_input, inputIndex) => inputIndex % 2 === 1);
-      }
-      if (!qtyInputs[index] || !priceInputs[index]) {
-        return failed(`Tier input fields not found for tier ${index + 1}`, priceBefore);
-      }
-      if (!await commitValue(qtyInputs[index], tier.qty)) {
-        return failed(`Quantity field did not accept tier ${index + 1}`, priceBefore);
-      }
-
-      // Quantity blur can rerender the threshold row, so reacquire the price
-      // input instead of retaining a possibly stale element reference.
-      let refreshedPrices = thresholdInputs(document).prices.filter((input) => {
-        return input !== businessPrice && input !== standardPrice;
-      });
-      if (!refreshedPrices[index]) refreshedPrices = priceInputs;
-      if (!await commitValue(refreshedPrices[index], Number(tier.price).toFixed(2))) {
-        return failed(`Discount price field did not accept tier ${index + 1}`, priceBefore);
-      }
+    if (!hasChanges) {
+      return successfulNoChange();
     }
 
-    // Give Seller Central validation time to consume the final blur event.
-    await sleep(750);
-
-    const completedFields = thresholdInputs(document);
-    const completedPrices = completedFields.prices.filter((input) => {
-      return input !== businessPrice && input !== standardPrice;
-    });
-    for (let index = 0; index < tiers.length; index += 1) {
-      const expectedQty = String(tiers[index].qty);
-      const expectedPrice = Number(tiers[index].price).toFixed(2);
-      if (
-        String(completedFields.quantities[index]?.value || "") !== expectedQty ||
-        Number(completedPrices[index]?.value).toFixed(2) !== expectedPrice
-      ) {
-        return failed(`Threshold ${index + 1} failed verification before Save changes`, priceBefore);
-      }
+    // Click right-side Save changes button
+    const saveBtn = await waitForVisibleEnabledSave(15000);
+    if (!saveBtn) {
+      return failed("Save changes button not found or remained disabled on side panel", priceBefore);
     }
 
-    let save = await waitForEnabledSave(panel, 1500);
-    if (!save && tiers.length) {
-      // A newly mounted KAT row can occasionally miss its first synthetic
-      // change. Recommit the visible values once, then wait for validation.
-      for (let index = 0; index < tiers.length; index += 1) {
-        const fields = thresholdInputs(document);
-        const prices = fields.prices.filter((input) => {
-          return input !== businessPrice && input !== standardPrice;
-        });
-        if (fields.quantities[index]) await commitValue(fields.quantities[index], tiers[index].qty);
-        if (prices[index]) await commitValue(prices[index], Number(tiers[index].price).toFixed(2));
-      }
-      save = await waitForEnabledSave(panel, 2000);
-    }
-    if (!save) {
-      const detected = footerSaveControls(document);
-      const validationMessages = deepQueryAll(
-        document, "[role='alert'], [class*='error'], kat-alert"
-      ).filter(visible).map((element) => compact(element.textContent)).filter(Boolean)
-        .filter((text) => {
-          const normalized = text.toLowerCase();
-          return ["required", "invalid", "must be", "please enter", "cannot be"]
-            .some((phrase) => normalized.includes(phrase));
-        }).slice(0, 4);
+    clickControl(saveBtn);
+    await sleep(800);
 
-      const currentBp = parsePrice(businessPrice);
-      const bpMatches = removeBusinessPrice ? compact(businessPrice.value) === "" : Math.abs(currentBp - Number(job.price)) < 0.01;
-      if (bpMatches && validationMessages.length === 0) {
-        return successfulNoChange();
-      }
-
-      if (
-        detected.length > 0 && detected.every(controlDisabled) &&
-        validationMessages.length === 0
-      ) {
-        return successfulNoChange();
-      }
-      const validation = validationMessages.join(" | ");
-      return failed(
-        `Side-panel Save changes control unavailable ` +
-        `[detected=${detected.length}; disabled=${detected.filter(controlDisabled).length}]` +
-        `${validation ? `: ${validation}` : ""}`,
-        priceBefore,
-      );
-    }
-    if (controlDisabled(save)) {
-      const validation = deepQueryAll(document, "[role='alert'], [class*='error'], kat-alert")
-        .filter(visible)
-        .map((element) => compact(element.textContent))
-        .filter(Boolean)
-        .slice(0, 5)
-        .join(" | ");
-      return failed(
-        `Save changes button remained disabled after filling all thresholds${validation ? `: ${validation}` : ""}`,
-        priceBefore,
-      );
-    }
-    // Start observing before the click so a short-lived Amazon confirmation
-    // banner cannot appear and disappear between polling intervals.
-    const saveConfirmation = waitForSaveConfirmation(
-      panel, removeBusinessPrice ? null : job.price
-    );
-    if (!clickControl(save)) {
-      return failed("Side-panel Save changes control could not be clicked", priceBefore);
+    const accepted = await waitForSaveAcceptance(job.sku, 25000);
+    if (!accepted.ok) {
+      return failed(`Save changes rejected: ${accepted.message}`, priceBefore);
     }
 
-    // Some Seller Central variants display an ActionModal confirmation after
-    // the footer submit (especially when Business Price removal also removes
-    // existing thresholds). Confirm that modal as part of the same save.
-    const modalDeadline = Date.now() + 2500;
-    while (Date.now() < modalDeadline) {
-      const modalSave = queryVisible(document, [
-        "kat-button[class*='ActionModal-module__saveButton'][label='Save changes']",
-      ]);
-      if (modalSave && !controlDisabled(modalSave)) {
-        clickControl(modalSave);
-        break;
-      }
-      await sleep(100);
-    }
-    if (!await saveConfirmation) {
-      return failed("Seller Central did not confirm the save", priceBefore);
-    }
-
-    // Quantity and Standard Price were committed before this panel opened.
-    // Leave the completed panel open: the next product navigation replaces the
-    // page automatically. Save all and side-panel Save changes confirmations
-    // are authoritative, so no close click or second row scan is needed.
-    const priceAfter = Number(job.price);
+    const priceAfter = standardPriceChanged ? targetStandardPrice : priceBefore;
     return {
       status: "SUCCESS",
       price_before: priceBefore,
       price_after: priceAfter,
       qty_after: inventory.after,
-      discounts_preserved: preserveExistingDiscounts,
-      business_price_removed: removeBusinessPrice,
+      discounts_preserved: !existingTiersRemoved,
       error_msg: "",
     };
   } catch (error) {

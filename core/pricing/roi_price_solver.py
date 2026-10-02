@@ -57,6 +57,9 @@ def find_minimum_price_for_roi(
         high_roi = eval_price_func(high / 100.0)
         step *= 2
 
+    if high_roi < target_roi:
+        raise RuntimeError(f"Could not reach target ROI {target_roi}% within search limits")
+
     while high - low > 1:
         middle = (low + high) // 2
         roi = eval_price_func(middle / 100.0)
