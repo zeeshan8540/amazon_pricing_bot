@@ -1358,35 +1358,8 @@ def main():
                                 selected_runs.append(representative)
                         elif representative:
                             selected_runs.append(representative)
-                    # Preserve existing healthy applied discount (Columns P-S) if >= 2.0% ROI and not superseded by competitor
-                    try:
-                        existing_qty = int(row.get("qty") or 0)
-                        existing_dis_price = float(row.get("dis_unit_price") or 0.0)
-                        unit_cost_val = float(row.get("cost") or row.get("source_cost") or row.get("prime_cost") or 0.0)
-                        weight_val = float(row.get("weight_lbs") or row.get("weight") or 0.0)
-
-                        if existing_qty > 1 and existing_dis_price > 0 and unit_cost_val > 0:
-                            existing_metrics = calculate_quantity_tier_roi(existing_dis_price, unit_cost_val, weight_val, existing_qty)
-                            existing_roi = existing_metrics.get("computed_roi_pct", -999.0)
-                        
-                            if existing_roi >= settings.TARGET_ROI:
-                                already_has_qty = any(int(item.get("qty", 0)) == existing_qty for item in selected_runs)
-                                if not already_has_qty:
-                                    preserved_tier = {
-                                        "qty": existing_qty,
-                                        "price": existing_dis_price,
-                                        "roi_pct": existing_roi,
-                                        "margin_pct": existing_metrics.get("computed_margin_pct", 0.0),
-                                        "desc": f"QTY {existing_qty} | ${existing_dis_price:.2f} | Applied Discount",
-                                        "reapply_exact": True,
-                                    }
-                                    selected_runs.append(preserved_tier)
-                                    logger.info(
-                                        f"Preserved existing healthy applied discount for Row {row_idx}: "
-                                        f"QTY {existing_qty} @ ${existing_dis_price:.2f} (ROI {existing_roi:.2f}% >= 2.0%)."
-                                    )
-                    except Exception as ex_tier_err:
-                        logger.error(f"Error checking existing applied discount for Row {row_idx}: {ex_tier_err}")
+                    # Note: Already applied discounts are inspected and audited directly
+                    # from LIVE Seller Central in memory (not from sheet columns).
 
                     # C. Keep collected price runs in memory. They will be batched into the 1 single API call at the end of the row.
                     sheet_tiers = selected_runs[:5]  # use in-memory values directly
