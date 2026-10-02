@@ -386,20 +386,14 @@ def refresh_spr_financials(sheets_client, sheets_writer, row, stock, dry_run=Fal
         )
         return {"price": current_price, "price_changed": False, "weight_lbs": weight_lbs, "cost": cost}
 
-    # Write source weight (M) and cost (R) to sheet for logging/audit only.
-    try:
-        sheets_writer.write_source_metrics(row["row_idx"], weight_lbs, cost)
-    except Exception as exc:
-        logger.warning("Could not write combined source metrics for row %s: %s; trying cost only...", row["row_idx"], exc)
-        if cost > 0:
-            try:
-                sheets_writer.write_source_cost(row["row_idx"], cost)
-            except Exception as cost_exc:
-                logger.error("Failed to write source cost for row %s: %s", row["row_idx"], cost_exc)
-
+    # Record source weight (M) and cost (R) in memory to batch in 1 single API call per row.
     row["cost"] = cost
     row["source_cost"] = cost
     row["weight_lbs"] = weight_lbs
+    logger.info(
+        "Row %s source metrics recorded in memory: weight=%.4f lbs, cost=$%.2f (will be batched in 1 API call).",
+        row["row_idx"], weight_lbs, cost,
+    )
 
     # All ROI and price decisions are made fully in memory.
     metrics = calculate_pricing_metrics(cost, current_price, weight_lbs)
@@ -444,16 +438,14 @@ def refresh_secondary_sheet_financials(sheets_client, sheets_writer, row, new_pa
     current_price = float(row.get("current_price") or 0.0)
     cost = float(new_pack_cost)
 
-    if not dry_run:
-        try:
-            sheets_writer.write_source_cost(row_idx, cost)
-        except Exception as cost_exc:
-            logger.warning("Failed to write source cost for row %s: %s", row_idx, cost_exc)
-
     row["cost"] = cost
     row["source_cost"] = cost
     row["prime_cost"] = cost
     row["weight_lbs"] = weight_lbs
+    logger.info(
+        "Row %s secondary pack cost recorded in memory: $%.2f (will be batched in 1 API call).",
+        row_idx, cost,
+    )
 
     metrics = calculate_pricing_metrics(cost, current_price, weight_lbs)
     current_roi = metrics["computed_roi_pct"]
@@ -1167,6 +1159,8 @@ def main():
                             output_data=output_data,
                             stock_status=row.get("stock_status"),
                             original_stock_status=row.get("original_stock_status"),
+                            weight_lbs=row.get("weight_lbs"),
+                            cost=row.get("cost") or row.get("source_cost"),
                         )
                     except Exception as sheet_err:
                         logger.error(
@@ -1291,10 +1285,7 @@ def main():
                                     row["cost"] = unit_cost
                                     row["source_cost"] = unit_cost
                                     logger.info(f"Row {row_idx}: Calculated cost=${unit_cost:.2f} from SPR unit price ${spr_unit_cost:.2f} * Column F multiplier x{mult}")
-                                    try:
-                                        sheets_writer.write_source_cost(row_idx, unit_cost)
-                                    except Exception as c_err:
-                                        logger.warning(f"Could not write calculated cost to Column R: {c_err}")
+                                    logger.info(f"Row {row_idx}: Stored cost=${unit_cost:.2f} in memory for single-call batch write.")
                             weight = float(row.get("weight_lbs") or row.get("weight") or 0.0)
                             if qty > 1:
                                 metrics = calculate_quantity_tier_roi(target_price, unit_cost, weight, qty)
@@ -1396,23 +1387,13 @@ def main():
                     except Exception as ex_tier_err:
                         logger.error(f"Error checking existing applied discount for Row {row_idx}: {ex_tier_err}")
 
-                    # C. Write collected price runs to AI:BB for logging/audit only.
-                    # ROI is already computed in memory; the sheet is NOT read back.
+                    # C. Keep collected price runs in memory. They will be batched into the 1 single API call at the end of the row.
                     sheet_tiers = selected_runs[:5]  # use in-memory values directly
-                    sheet_sync_ok = False
-                    try:
-                        logger.info(
-                            "Row %s phase 3/4: logging collected discounts to Google Sheets "
-                            "(log only; ROI is computed in memory, sheet is not read back)...",
-                            row_idx,
-                        )
-                        sheets_writer.write_b2b_tiers(row_idx, sheet_tiers)
-                        sheet_sync_ok = True
-                    except Exception as sheet_tier_error:
-                        logger.error(
-                            "Failed to log collected offers to Google Sheets: "
-                            f"{sheet_tier_error}"
-                        )
+                    sheet_sync_ok = True
+                    logger.info(
+                        "Row %s phase 3/4: %s collected discount tier(s) held in memory for single-call batch write.",
+                        row_idx, len(sheet_tiers),
+                    )
 
                     # D. Build b2b_results from in-memory evaluated runs (no sheet read-back).
                     b2b_results = []

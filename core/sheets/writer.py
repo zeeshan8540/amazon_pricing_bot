@@ -98,6 +98,9 @@ class SheetsWriter:
     def write_stock_status(self, row_idx: int, status: str):
         """Write only the authorized stock-status cell in column I."""
         value = str(status or "").strip()
+        allowed = {"", "out of stock", "not listed", "buybox", "discounts", "random"}
+        if value.casefold() not in allowed:
+            raise ValueError(f"Unauthorized stock status value: {value!r}")
         range_name = f"{STOCK_STATUS_COL}{row_idx}:{STOCK_STATUS_COL}{row_idx}"
         self._validate_range(range_name, STOCK_STATUS_COL, STOCK_STATUS_COL)
         logger.info("Writing stock status to row %s: %r", row_idx, value)

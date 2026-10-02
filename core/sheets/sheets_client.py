@@ -329,8 +329,11 @@ class SheetsClient:
         """
         try:
             candidate_rows = []
-            for r in [sample_row, sample_row + 1, 4, 5, 2, 3, 6, 7]:
-                if r >= 2 and r not in candidate_rows:
+            for r in [sample_row, sample_row + 1, sample_row + 2, sample_row + 3]:
+                if r >= 1 and r not in candidate_rows:
+                    candidate_rows.append(r)
+            for r in [4, 5]:
+                if r >= 1 and r not in candidate_rows:
                     candidate_rows.append(r)
 
             formulas = {
@@ -348,6 +351,11 @@ class SheetsClient:
             profit_col_idx = get_col_idx("profit")
             margin_col_idx = get_col_idx("margin")
             tier_roi_col_idx = get_col_idx("roi")
+
+            logger.info(
+                "Fetching active formulas directly from Google Sheet starting from commanded row %s (value_render_option='FORMULA')...",
+                sample_row,
+            )
 
             for r in candidate_rows:
                 try:
@@ -409,8 +417,9 @@ class SheetsClient:
                 formulas["AH_tier_roi"] = f"=(AC{sample_row}-AD{sample_row})/AC{sample_row}"
 
             logger.info(
-                "Direct Sheet Formulas loaded & active: "
+                "Direct Sheet Formulas read & cached from starting row %s: "
                 "Target Price (%s): '%s' | Landed Cost (%s): '%s' | Base ROI (%s): '%s' | Tier ROI (%s): '%s'",
+                sample_row,
                 p_letter,
                 formulas.get("N_base_price") or "N/A",
                 s_letter,
