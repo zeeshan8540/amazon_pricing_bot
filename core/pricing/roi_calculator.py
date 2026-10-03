@@ -6,6 +6,129 @@ from typing import Dict, Any, Optional
 
 logger = logging.getLogger("bot.roi_calculator")
 
+import os
+import json
+from datetime import datetime
+
+FORMULA_DB_PATH = os.path.join("state", "sheet_formulas_db.json")
+
+
+class FormulaStore:
+    """
+    Persistent database for remembering and verifying Google Sheet formulas per spreadsheet & tab.
+    Ensures formulas discovered from the user's sheet or configuration are persisted locally,
+    verified on every startup, updated when user modifies the sheet, and seamlessly restored
+    if the Google Sheets API experiences transient failures or returns static cells.
+    """
+
+    def __init__(self, db_path: str = FORMULA_DB_PATH):
+        self.db_path = db_path
+        os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
+
+    def _make_key(self, spreadsheet_id: str, sheet_name: str) -> str:
+        s_id = str(spreadsheet_id or "").strip()
+        s_name = str(sheet_name or "").strip().lower()
+        return f"{s_id}::{s_name}"
+
+    def load_db(self) -> Dict[str, Any]:
+        if not os.path.exists(self.db_path):
+            return {}
+        try:
+            with open(self.db_path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception as e:
+            logger.warning("Could not read formula database at %s: %s", self.db_path, e)
+            return {}
+
+    def save_db(self, db: Dict[str, Any]) -> None:
+        try:
+            temp_path = f"{self.db_path}.tmp"
+            with open(temp_path, "w", encoding="utf-8") as f:
+                json.dump(db, f, indent=2, ensure_ascii=False)
+            if os.path.exists(self.db_path):
+                os.replace(temp_path, self.db_path)
+            else:
+                os.rename(temp_path, self.db_path)
+        except Exception as e:
+            logger.warning("Could not write formula database to %s: %s", self.db_path, e)
+
+    def get_stored_formulas(self, spreadsheet_id: str, sheet_name: str) -> Dict[str, str]:
+        db = self.load_db()
+        key = self._make_key(spreadsheet_id, sheet_name)
+        entry = db.get(key)
+        if entry and isinstance(entry, dict) and "formulas" in entry:
+            return dict(entry.get("formulas") or {})
+        return {}
+
+    def save_formulas(
+        self,
+        spreadsheet_id: str,
+        sheet_name: str,
+        formulas: Dict[str, str],
+        sample_row: int = 0,
+    ) -> None:
+        if not formulas:
+            return
+        db = self.load_db()
+        key = self._make_key(spreadsheet_id, sheet_name)
+        db[key] = {
+            "spreadsheet_id": spreadsheet_id,
+            "sheet_name": sheet_name,
+            "sample_row": sample_row,
+            "updated_at": datetime.now().isoformat(),
+            "formulas": dict(formulas),
+        }
+        self.save_db(db)
+
+    def verify_and_update_formulas(
+        self,
+        spreadsheet_id: str,
+        sheet_name: str,
+        current_formulas: Dict[str, str],
+        sample_row: int = 0,
+    ) -> Dict[str, str]:
+        stored = self.get_stored_formulas(spreadsheet_id, sheet_name)
+        has_real_formulas = any(
+            str(v).strip().startswith("=") for v in (current_formulas or {}).values()
+        )
+
+        if has_real_formulas:
+            changed = False
+            for k, v in current_formulas.items():
+                if stored.get(k) != v:
+                    changed = True
+                    break
+
+            if changed or not stored:
+                self.save_formulas(spreadsheet_id, sheet_name, current_formulas, sample_row=sample_row)
+                logger.info(
+                    "Google Sheet formulas updated in database for '%s' (sheet '%s'): %d formula(s) stored.",
+                    spreadsheet_id,
+                    sheet_name,
+                    len(current_formulas),
+                )
+            else:
+                logger.info(
+                    "Google Sheet formulas verified with stored database for '%s' (sheet '%s').",
+                    spreadsheet_id,
+                    sheet_name,
+                )
+            return dict(current_formulas)
+        else:
+            if stored:
+                logger.info(
+                    "Using %d verified sheet formulas from persistent database for '%s' (sheet '%s'): %s",
+                    len(stored),
+                    spreadsheet_id,
+                    sheet_name,
+                    stored,
+                )
+                return dict(stored)
+            return dict(current_formulas or {})
+
+
+formula_store = FormulaStore()
+
 # In-memory formula cache remembered for all products in the bot run
 # Populated dynamically at startup from the active Google Sheet or via LLM fallback
 _CACHED_SHEET_FORMULAS: Dict[str, str] = {}
@@ -42,12 +165,28 @@ def evaluate_universal_sheet_row(
     Universally evaluates an entire spreadsheet row in memory across multiple topological passes.
     Handles ANY number of intermediate formula columns, custom formulas, or arbitrary column layouts.
     """
+    def excel_if(cond, true_val, false_val=0.0):
+        return true_val if cond else false_val
+
+    def excel_sum(*args):
+        tot = 0.0
+        for a in args:
+            if isinstance(a, (list, tuple)):
+                tot += sum(float(x or 0.0) for x in a)
+            else:
+                tot += float(a or 0.0)
+        return tot
+
     scope: Dict[str, Any] = {
         "math": math,
         "min": min,
         "max": max,
         "round": round,
         "abs": abs,
+        "IF": excel_if,
+        "if": excel_if,
+        "SUM": excel_sum,
+        "sum": excel_sum,
     }
     for k, v in (initial_values or {}).items():
         if isinstance(v, (int, float)):
@@ -66,23 +205,38 @@ def evaluate_universal_sheet_row(
             if col_letter:
                 cleaned_formulas[col_letter] = cleaned
 
+    # Pop columns that have explicit formulas from scope so formulas always take precedence over defaults
+    fallback_defaults = {}
+    for col_letter in cleaned_formulas:
+        if col_letter in scope:
+            fallback_defaults[col_letter] = scope.pop(col_letter)
+        if col_letter.lower() in scope:
+            scope.pop(col_letter.lower())
+
+    # Iterative topological DAG relaxation solver
     for pass_num in range(max_passes):
-        evaluated_in_pass = 0
+        changed = False
         for col_letter, expr in cleaned_formulas.items():
-            if col_letter in scope:
-                continue
             try:
                 val = eval(expr, {"__builtins__": {}}, scope)
                 if val is not None:
                     float_val = float(val)
                     if math.isfinite(float_val):
-                        scope[col_letter] = float_val
-                        scope[col_letter.lower()] = float_val
-                        evaluated_in_pass += 1
+                        old_val = scope.get(col_letter)
+                        if old_val is None or abs(old_val - float_val) > 1e-6:
+                            scope[col_letter] = float_val
+                            scope[col_letter.lower()] = float_val
+                            changed = True
             except Exception:
                 pass
-        if evaluated_in_pass == 0:
+        if not changed:
             break
+
+    # Restore fallback defaults for any formula columns that could not be evaluated
+    for col_letter, def_val in fallback_defaults.items():
+        if col_letter not in scope:
+            scope[col_letter] = def_val
+            scope[col_letter.lower()] = def_val
 
     return scope
 
@@ -176,13 +330,22 @@ def calculate_shipping_cost(weight_lbs: float, unit_cost: float) -> float:
     Calculates shipping cost dynamically.
     Evaluates remembered shipping/landed cost formula from Google Sheet in memory.
     """
+    from core.sheets.column_map import get_col_letter
     weight = max(0.0, float(weight_lbs or 0.0))
     cost = max(0.0, float(unit_cost or 0.0))
 
     formulas = _CACHED_SHEET_FORMULAS
-    shipping_formula = formulas.get("shipping_formula") or formulas.get("shipping", "")
+    ship_col = get_col_letter("shipping")
+    tier_ship_col = get_col_letter("tier_shipping")
+    shipping_formula = (
+        formulas.get("shipping_formula")
+        or (formulas.get(f"{ship_col}_shipping") if ship_col else "")
+        or (formulas.get(ship_col) if ship_col and ship_col in formulas else "")
+        or (formulas.get(f"{tier_ship_col}_shipping") if tier_ship_col else "")
+        or formulas.get("shipping", "")
+    )
     if shipping_formula:
-        ctx = {"weight": weight, "cost": cost}
+        ctx = {"weight": weight, "cost": cost, "lb": weight, "lbs": weight}
         return evaluate_sheet_formula(shipping_formula, ctx, default_val=10.50)
 
     # Standard shipping calculation when no custom shipping formula string is specified
@@ -202,7 +365,7 @@ def calculate_pricing_metrics(prime_cost: float, current_sc_price: float, weight
     remembered from the Google Sheet (or LLM fallback) in memory.
     Columns are resolved dynamically based on the user's active sheet mapping.
     """
-    from core.sheets.column_map import get_col_letter
+    from core.sheets.column_map import ACTIVE_COL_POSITIONS, get_col_letter
 
     fee_pct = getattr(settings, "AMAZON_REFERRAL_FEE_PCT", 15.0) / 100.0
     shipping_cost = calculate_shipping_cost(weight_lbs, prime_cost)
@@ -239,12 +402,30 @@ def calculate_pricing_metrics(prime_cost: float, current_sc_price: float, weight
         "cost": cost,
         "shipping": shipping_cost,
         "landed_cost": total_cost,
+        "total_cost": total_cost,
         "fee_pct": fee_pct,
         "target_roi_frac": target_roi,
+        "roi": target_roi,
         "qty": 1,
         "revenue": price,
         "total_landed_cost": total_cost,
     }
+
+    # Dynamically inject every mapped column into eval_ctx
+    for role, col_idx in ACTIVE_COL_POSITIONS.items():
+        col_let = get_col_letter(role)
+        if not col_let:
+            continue
+        if role in ("price", "baseprice"):
+            eval_ctx.setdefault(col_let, price)
+        elif role in ("cost", "sourcecost", "buycost"):
+            eval_ctx.setdefault(col_let, cost)
+        elif role in ("shipping", "shippingcost"):
+            eval_ctx.setdefault(col_let, shipping_cost)
+        elif role in ("weight", "lb", "lbs"):
+            eval_ctx.setdefault(col_let, weight_lbs)
+        elif role in ("landed_cost", "totalcost"):
+            eval_ctx.setdefault(col_let, total_cost)
 
     # Evaluate multi-pass spreadsheet dependency graph in memory
     evaluated_row = evaluate_universal_sheet_row(formulas, eval_ctx)
@@ -284,7 +465,9 @@ def calculate_pricing_metrics(prime_cost: float, current_sc_price: float, weight
         roi_pct = (profit / total_cost * 100.0) if total_cost > 0 else 0.0
 
     # Evaluate Floor Price from remembered sheet formula
-    if base_price_formula:
+    if price_col in evaluated_row and price_col != cost_col:
+        suggested_sc_price = round(evaluated_row[price_col], 2)
+    elif base_price_formula:
         suggested_sc_price = evaluate_sheet_formula(base_price_formula, eval_ctx, default_val=(total_cost * (1.0 + target_roi)) / (1.0 - fee_pct) if fee_pct < 1.0 else price)
         suggested_sc_price = round(suggested_sc_price, 2)
     elif fee_pct < 1.0:
@@ -302,6 +485,7 @@ def calculate_pricing_metrics(prime_cost: float, current_sc_price: float, weight
         "remembered_formula": base_roi_formula or f"={base_roi_col}",
     }
 
+
 def calculate_quantity_tier_roi(
     unit_selling_price: float,
     unit_buy_cost: float,
@@ -312,8 +496,9 @@ def calculate_quantity_tier_roi(
     """
     Calculates quantity tier metrics in local CPU memory using the active formulas
     remembered from the Google Sheet. Columns are resolved dynamically based on the user's active sheet mapping.
+    Interconnected formulas are resolved topologically via multi-pass spreadsheet DAG evaluation.
     """
-    from core.sheets.column_map import get_col_letter
+    from core.sheets.column_map import ACTIVE_COL_POSITIONS, get_col_letter
 
     qty = max(1, int(quantity or 1))
     unit_price = max(0.0, float(unit_selling_price or 0.0))
@@ -333,49 +518,117 @@ def calculate_quantity_tier_roi(
     tier_ship_col = get_col_letter("tier_shipping") or "Z"
     tier_wt_col = get_col_letter("tier_weight") or "AA"
     tier_rev_col = get_col_letter("tier_revenue") or "AB"
+    tier_dis_col = get_col_letter("tier_dis_price") or "AC"
     tier_cost_col = get_col_letter("tier_cost") or "AD"
     tier_tc_col = get_col_letter("tier_total_cost") or "AE"
     tier_prof_col = get_col_letter("tier_profit") or "AF"
     tier_off_col = get_col_letter("tier_pct_off") or "AG"
     tier_roi_col = get_col_letter("roi") or "AH"
-    profit_col = get_col_letter("profit") or "AF"
-    margin_col = get_col_letter("margin") or "V"
-
-    tier_roi_formula = formulas.get(f"{tier_roi_col}_tier_roi") or formulas.get("tier_roi_formula") or formulas.get(tier_roi_col, "")
-    profit_formula = formulas.get(f"{profit_col}_profit") or formulas.get("profit_formula") or formulas.get(profit_col, "")
-    margin_formula = formulas.get(f"{margin_col}_margin") or formulas.get("margin_formula") or formulas.get(margin_col, "")
+    profit_col = get_col_letter("profit") or tier_prof_col
+    margin_col = get_col_letter("margin") or "W"
 
     eval_ctx = {
-        qty_col: qty,
-        price_col: unit_price,
-        tier_ship_col: tier_shipping,
-        tier_wt_col: total_weight,
-        tier_cost_col: total_buy_cost,
-        tier_rev_col: total_revenue,
-        tier_tc_col: tier_total_landed_cost,
-        get_col_letter("price"): unit_price,
-        get_col_letter("cost"): unit_cost,
+        # Semantic variable names
+        "qty": qty,
+        "quantity": qty,
         "price": unit_price,
+        "unit_price": unit_price,
         "cost": unit_cost,
+        "unit_cost": unit_cost,
         "shipping": tier_shipping,
-        "landed_cost": tier_total_landed_cost,
+        "tier_shipping": tier_shipping,
+        "weight": total_weight,
+        "total_weight": total_weight,
+        "revenue": total_revenue,
+        "total_price": total_revenue,
+        "dis_price": total_revenue,
+        "tier_cost": total_buy_cost,
+        "total_buy_cost": total_buy_cost,
         "total_cost": tier_total_landed_cost,
+        "total_landed_cost": tier_total_landed_cost,
+        "tier_total_cost": tier_total_landed_cost,
         "fee_pct": fee_pct,
         "target_roi_frac": getattr(settings, "TARGET_ROI", 2.0) / 100.0,
-        "qty": qty,
-        "revenue": total_revenue,
-        "total_landed_cost": tier_total_landed_cost,
+        "roi": getattr(settings, "TARGET_ROI", 2.0) / 100.0,
     }
 
-    # Evaluate multi-pass spreadsheet dependency graph in memory
+    # Dynamically map all active column positions
+    for role, col_idx in ACTIVE_COL_POSITIONS.items():
+        col_let = get_col_letter(role)
+        if not col_let:
+            continue
+        if role in ("temp_qty", "qty"):
+            eval_ctx.setdefault(col_let, qty)
+        elif role in ("temp_price", "dis_unit_price"):
+            eval_ctx.setdefault(col_let, unit_price)
+        elif role == "price":
+            eval_ctx.setdefault(col_let, unit_price)
+        elif role == "cost":
+            eval_ctx.setdefault(col_let, unit_cost)
+        elif role == "tier_cost":
+            eval_ctx.setdefault(col_let, total_buy_cost)
+        elif role == "shipping":
+            eval_ctx.setdefault(col_let, calculate_shipping_cost(weight, unit_cost))
+        elif role == "tier_shipping":
+            eval_ctx.setdefault(col_let, tier_shipping)
+        elif role == "weight":
+            eval_ctx.setdefault(col_let, weight)
+        elif role == "tier_weight":
+            eval_ctx.setdefault(col_let, total_weight)
+        elif role in ("tier_revenue", "total_price"):
+            eval_ctx.setdefault(col_let, total_revenue)
+        elif role in ("tier_dis_price", "dis_price"):
+            eval_ctx.setdefault(col_let, total_revenue)
+        elif role == "landed_cost":
+            eval_ctx.setdefault(col_let, unit_cost + calculate_shipping_cost(weight, unit_cost))
+        elif role == "tier_total_cost":
+            eval_ctx.setdefault(col_let, tier_total_landed_cost)
+
+    # Standard fallback letter aliases so NO formula fails with NameError
+    eval_ctx.setdefault("X", qty)
+    eval_ctx.setdefault("Y", unit_price)
+    eval_ctx.setdefault("Z", tier_shipping)
+    eval_ctx.setdefault("AA", tier_shipping)
+    eval_ctx.setdefault("AB", total_weight)
+    eval_ctx.setdefault("AC", total_revenue)
+    eval_ctx.setdefault("AD", total_revenue)
+    eval_ctx.setdefault("AE", total_buy_cost)
+    eval_ctx.setdefault("AF", tier_total_landed_cost)
+
+    # Base Qty 1 columns available to tiered formulas (e.g. AD = X * R, AA = X * M, AG = (N - Y) / N)
+    base_price_col = get_col_letter("price")
+    base_cost_col = get_col_letter("cost")
+    base_weight_col = get_col_letter("weight")
+    base_ship_col = get_col_letter("shipping")
+    base_landed_col = get_col_letter("landed_cost")
+
+    if base_cost_col and base_cost_col not in eval_ctx:
+        eval_ctx[base_cost_col] = unit_cost
+    if base_price_col and base_price_col not in eval_ctx:
+        eval_ctx[base_price_col] = unit_price
+    if base_weight_col and base_weight_col not in eval_ctx:
+        eval_ctx[base_weight_col] = weight
+    if base_ship_col and base_ship_col not in eval_ctx:
+        eval_ctx[base_ship_col] = calculate_shipping_cost(weight, unit_cost)
+    if base_landed_col and base_landed_col not in eval_ctx:
+        eval_ctx[base_landed_col] = unit_cost + calculate_shipping_cost(weight, unit_cost)
+
+    # Multi-pass universal evaluation across all columns
     evaluated_row = evaluate_universal_sheet_row(formulas, eval_ctx)
 
+    # Resolve revenue and total cost from evaluated row
     if tier_rev_col in evaluated_row:
         total_revenue = evaluated_row[tier_rev_col]
+    if tier_dis_col in evaluated_row:
+        total_revenue = evaluated_row[tier_dis_col]
     if tier_tc_col in evaluated_row:
         tier_total_landed_cost = evaluated_row[tier_tc_col]
 
-    # Evaluate tier profit from remembered sheet formula
+    tier_roi_formula = formulas.get(f"{tier_roi_col}_tier_roi") or formulas.get("tier_roi_formula") or formulas.get(tier_roi_col, "")
+    profit_formula = formulas.get(f"{tier_prof_col}_profit") or formulas.get("profit_formula") or formulas.get(tier_prof_col, "")
+    margin_formula = formulas.get(f"{margin_col}_margin") or formulas.get("margin_formula") or formulas.get(margin_col, "")
+
+    # Profit
     if tier_prof_col in evaluated_row:
         tier_profit = evaluated_row[tier_prof_col]
     elif profit_formula:
@@ -383,7 +636,7 @@ def calculate_quantity_tier_roi(
     else:
         tier_profit = (total_revenue * (1.0 - fee_pct)) - tier_total_landed_cost
 
-    # Evaluate tier margin from remembered sheet formula
+    # Margin
     if margin_formula:
         tier_margin_pct = evaluate_sheet_formula(margin_formula, eval_ctx, default_val=(tier_profit / total_revenue * 100.0) if total_revenue > 0 else 0.0)
         if abs(tier_margin_pct) < 1.0 and tier_margin_pct != 0.0:
@@ -391,15 +644,22 @@ def calculate_quantity_tier_roi(
     else:
         tier_margin_pct = (tier_profit / total_revenue * 100.0) if total_revenue > 0 else 0.0
 
-    # Evaluate tier ROI from remembered sheet formula
+    # ROI %
     if tier_roi_col in evaluated_row:
         raw_tier_roi = evaluated_row[tier_roi_col]
-        tier_roi_pct = raw_tier_roi * 100.0 if abs(raw_tier_roi) < 1.0 and raw_tier_roi != 0.0 else raw_tier_roi
+    elif "roi" in evaluated_row:
+        raw_tier_roi = evaluated_row["roi"]
+    elif "tier_roi" in evaluated_row:
+        raw_tier_roi = evaluated_row["tier_roi"]
     elif tier_roi_formula:
         raw_tier_roi = evaluate_sheet_formula(tier_roi_formula, eval_ctx, default_val=(tier_profit / tier_total_landed_cost * 100.0) if tier_total_landed_cost > 0 else 0.0)
-        tier_roi_pct = raw_tier_roi * 100.0 if abs(raw_tier_roi) < 1.0 and raw_tier_roi != 0.0 else raw_tier_roi
     else:
-        tier_roi_pct = (tier_profit / tier_total_landed_cost * 100.0) if tier_total_landed_cost > 0 else 0.0
+        raw_tier_roi = (tier_profit / tier_total_landed_cost * 100.0) if tier_total_landed_cost > 0 else 0.0
+
+    if abs(raw_tier_roi) < 1.0 and raw_tier_roi != 0.0:
+        raw_tier_roi *= 100.0
+
+    tier_roi_pct = raw_tier_roi
 
     return {
         "quantity": qty,

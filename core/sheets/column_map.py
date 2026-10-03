@@ -233,13 +233,45 @@ def sync_global_columns() -> None:
     update_constants_from_positions(ACTIVE_COL_POSITIONS)
 
 
+# Detailed mapping state tracked across configuration and headers
+MAPPED_COLUMNS_INFO: List[Dict[str, Any]] = []
+DIRECT_COLUMN_FORMULAS: Dict[str, str] = {}
+FORMULA_COLUMNS: Dict[str, str] = {}
+
+
+def get_mapped_columns_count() -> int:
+    """Returns the total number of uniquely mapped columns accessible to the bot."""
+    return len(MAPPED_COLUMNS_INFO) or len(ACTIVE_COL_POSITIONS)
+
+
+def get_column_mappings_list() -> List[Dict[str, Any]]:
+    """Returns the structured list of all mapped columns."""
+    return list(MAPPED_COLUMNS_INFO)
+
+
+def get_direct_column_formulas() -> Dict[str, str]:
+    """Returns any formulas directly provided by the user in column mapping fieldName or notes."""
+    return dict(DIRECT_COLUMN_FORMULAS)
+
+
+def get_formula_columns() -> Dict[str, str]:
+    """Returns mapping of column letters that represent formulas to their description/field name."""
+    return dict(FORMULA_COLUMNS)
+
+
 def load_column_mappings(mappings_input: Any = None) -> Dict[str, int]:
     """
     Loads dynamic column mappings in real time from:
     1. Direct dictionary/list argument
     2. Environment variable MAPPINGS_JSON
     3. column_mappings.json file in working directory
+    Supports direct formulas written in Field Name / Custom Identifier or Notes.
     """
+    global MAPPED_COLUMNS_INFO, DIRECT_COLUMN_FORMULAS, FORMULA_COLUMNS
+    MAPPED_COLUMNS_INFO.clear()
+    DIRECT_COLUMN_FORMULAS.clear()
+    FORMULA_COLUMNS.clear()
+
     raw_mappings = None
 
     if mappings_input:
@@ -266,7 +298,43 @@ def load_column_mappings(mappings_input: Any = None) -> Dict[str, int]:
                 continue
             col_val = item.get("column") or item.get("col") or item.get("col_letter") or ""
             field_name = item.get("fieldName") or item.get("field") or item.get("name") or ""
-            col_idx = col_letter_to_index(str(col_val))
+            permission = str(item.get("permission") or "").strip()
+            notes = str(item.get("notes") or "").strip()
+            col_letter = str(col_val).strip().upper()
+            col_idx = col_letter_to_index(col_letter)
+
+            MAPPED_COLUMNS_INFO.append({
+                "column": col_letter,
+                "col_idx": col_idx,
+                "fieldName": field_name,
+                "permission": permission,
+                "notes": notes,
+            })
+
+            # Check if user wrote a direct formula in Field Name or Notes
+            candidate_formula = ""
+            for text_val in [field_name, notes]:
+                text_clean = str(text_val).strip()
+                if text_clean.startswith("="):
+                    candidate_formula = text_clean
+                    break
+                elif any(op in text_clean for op in ["*", "/", "+", "-"]) and re.search(r'\b[A-Za-z]+\d*\b', text_clean):
+                    candidate_formula = f"={text_clean}"
+                    break
+            if candidate_formula and col_letter:
+                DIRECT_COLUMN_FORMULAS[col_letter] = candidate_formula
+                logger.info("Found direct formula from mapping for Column %s (%s): '%s'", col_letter, field_name, candidate_formula)
+
+            # Check if this column is designated as a formula / read-only column
+            is_formula_col = (
+                permission.lower() == "read only"
+                or "formula" in field_name.lower()
+                or "formula" in notes.lower()
+                or bool(candidate_formula)
+            )
+            if is_formula_col and col_letter:
+                FORMULA_COLUMNS[col_letter] = field_name or notes or "Formula"
+
             canonical = normalize_field_name(field_name)
             if canonical and col_idx > 0:
                 ACTIVE_COL_POSITIONS[canonical] = col_idx
@@ -274,9 +342,10 @@ def load_column_mappings(mappings_input: Any = None) -> Dict[str, int]:
     sync_global_columns()
 
     logger.info(
-        "Real-time column mapping active: ASIN=Col %s (%s), Link=Col %s (%s), "
+        "Real-time column mapping active (%d columns mapped): ASIN=Col %s (%s), Link=Col %s (%s), "
         "Cost=Col %s (%s), Price=Col %s (%s), Multiplier=Col %s (%s), "
         "Weight=Col %s (%s), Stock=Col %s (%s), Base ROI=Col %s (%s)",
+        len(MAPPED_COLUMNS_INFO),
         COL_ASIN, index_to_col_letter(COL_ASIN),
         COL_LINK, index_to_col_letter(COL_LINK),
         COL_COST, index_to_col_letter(COL_COST),
@@ -297,9 +366,11 @@ def load_column_mappings_from_headers(headers: List[str]) -> Dict[str, int]:
       Phase 1 (before QTY/Disc): Base metrics (Price, Cost, Shipping, Landed Cost, Profit, Base ROI)
       Phase 2 (from QTY/Disc onward): Discount Tiers (QTY, Dis Unit Price, Shipping, LB, Total Price, Tier Cost, Tier Total Cost, Tier Profit, %age OFF, Tier ROI)
     """
+    global MAPPED_COLUMNS_INFO, DIRECT_COLUMN_FORMULAS, FORMULA_COLUMNS
     if not headers or not isinstance(headers, list):
         return dict(ACTIVE_COL_POSITIONS)
 
+    MAPPED_COLUMNS_INFO.clear()
     in_discount_tier_zone = False
 
     for col_idx, raw_header in enumerate(headers, 1):
@@ -373,7 +444,23 @@ def load_column_mappings_from_headers(headers: List[str]) -> Dict[str, int]:
             elif cleaned_str in ("roi", "roi%", "tierroi"):
                 ACTIVE_COL_POSITIONS["roi"] = col_idx
 
+        # Track metadata for this header column
+        col_letter = index_to_col_letter(col_idx)
+        is_formula_col = "formula" in header_str.lower() or header_str.startswith("=") or any(w in header_str.lower() for w in ["roi", "profit", "margin", "total cost", "total price", "%age off", "dis price", "discount unit price"])
+        MAPPED_COLUMNS_INFO.append({
+            "column": col_letter,
+            "col_idx": col_idx,
+            "fieldName": header_str,
+            "permission": "Read Only" if is_formula_col else "Read & Write",
+            "notes": "",
+        })
+        if is_formula_col:
+            FORMULA_COLUMNS[col_letter] = header_str
+        if header_str.startswith("="):
+            DIRECT_COLUMN_FORMULAS[col_letter] = header_str
+
     sync_global_columns()
+    logger.info("Discovered %d columns from sheet headers (%d recognized semantic fields)", len(headers), len(ACTIVE_COL_POSITIONS))
     return dict(ACTIVE_COL_POSITIONS)
 
 

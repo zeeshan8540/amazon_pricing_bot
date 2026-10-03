@@ -747,7 +747,13 @@ def main():
 
     # Fetch active formulas directly from Google Sheet and cache them in memory for the run
     try:
+        from core.sheets.column_map import get_mapped_columns_count
         sheet_formulas = sheets_client.fetch_sheet_formulas(sample_row=start_row)
+        logger.info(
+            "Active column mapping: %d mapped columns from sheet/config. Verified and cached %d formulas in memory.",
+            get_mapped_columns_count(),
+            len(sheet_formulas or {}),
+        )
         if sheet_formulas:
             update_sheet_formulas(sheet_formulas)
             if os.getenv("HUGGINGFACE_API_TOKEN"):

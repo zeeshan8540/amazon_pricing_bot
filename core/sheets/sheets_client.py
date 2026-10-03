@@ -14,6 +14,9 @@ from core.sheets.column_map import (
     parse_percent_to_float,
     get_col_idx,
     get_col_letter,
+    load_column_mappings_from_headers,
+    get_mapped_columns_count,
+    get_direct_column_formulas,
 )
 from typing import List, Dict, Any
 
@@ -321,14 +324,45 @@ class SheetsClient:
             logger.error(f"Failed to fetch secondary price map from spreadsheet {target_id}: {exc}")
             raise
 
+    def fetch_sheet_headers(self) -> List[str]:
+        """
+        Discovers the column header row from Google Sheets and automatically updates
+        the active column mapping in real time. Inspects rows 1 through 3.
+        """
+        try:
+            for r in [1, 2, 3]:
+                try:
+                    row_vals = self.sheet.row_values(r)
+                    if not row_vals:
+                        continue
+                    row_str = " ".join(str(c).lower() for c in row_vals)
+                    if any(k in row_str for k in ["asin", "asins", "price", "cost", "link", "sku", "status"]):
+                        logger.info("Found sheet headers on row %d: %d columns detected", r, len(row_vals))
+                        load_column_mappings_from_headers(row_vals)
+                        logger.info(
+                            "Updated column mappings from sheet row %d: %d columns mapped",
+                            r,
+                            get_mapped_columns_count(),
+                        )
+                        return row_vals
+                except Exception as r_err:
+                    logger.debug("Header check for row %d skipped: %s", r, r_err)
+        except Exception as e:
+            logger.warning("Could not fetch sheet headers: %s", e)
+        return []
+
     def fetch_sheet_formulas(self, sample_row: int = 4) -> Dict[str, str]:
         """
         Reads raw formula strings directly from Google Sheet row(s) using value_render_option="FORMULA".
         Universally discovers ANY formulas across ANY columns depending on the user's sheet.
-        If the API is not working perfectly or cells contain static values, uses LLM (Hugging Face)
-        to resolve and complete the formulas to remember in memory for all remaining products.
+        Persists and verifies formulas using the FormulaStore database on startup.
+        If the API is not working perfectly or cells contain static values, uses stored formulas
+        or LLM fallback to resolve and complete the formulas to remember in memory for all remaining products.
         """
         formulas: Dict[str, str] = {}
+
+        # 1. First ensure column mappings are refreshed from sheet headers
+        self.fetch_sheet_headers()
 
         # Resolve column letters dynamically from the user's active column mapping
         p_letter = index_to_col_letter(get_col_idx("price"))
@@ -396,7 +430,31 @@ class SheetsClient:
         except Exception as exc:
             logger.warning("Could not read formula strings directly via API: %s", exc)
 
-        # If API is not working perfectly or essential formulas are missing: Use LLM to resolve formulas!
+        # Inject any direct formulas defined by the user in column mapping configuration
+        direct_map_formulas = get_direct_column_formulas()
+        for d_col, d_formula in direct_map_formulas.items():
+            if d_formula:
+                formulas[d_col] = d_formula
+                if d_col == p_letter:
+                    formulas[f"{p_letter}_base_price"] = d_formula
+                    formulas["base_price_formula"] = d_formula
+                elif d_col == u_letter:
+                    formulas[f"{u_letter}_base_roi"] = d_formula
+                    formulas["base_roi_formula"] = d_formula
+                elif d_col == ah_letter:
+                    formulas[f"{ah_letter}_tier_roi"] = d_formula
+                    formulas["tier_roi_formula"] = d_formula
+
+        # Verify against persistent formula database and restore if API was blank
+        from core.pricing.roi_calculator import formula_store, update_sheet_formulas
+        formulas = formula_store.verify_and_update_formulas(
+            self.spreadsheet_id,
+            self.sheet_name,
+            formulas,
+            sample_row=sample_row,
+        )
+
+        # If essential formulas are still missing after DB check: invoke LLM fallback
         essential_missing = not formulas.get(f"{u_letter}_base_roi") and not formulas.get("base_roi_formula")
         if essential_missing or not formulas:
             logger.info("API formula read returned incomplete formulas. Invoking LLM to get and store formulas in bot...")
@@ -451,6 +509,9 @@ class SheetsClient:
             formulas[f"{ah_letter}_tier_roi"] = f_str
             formulas["tier_roi_formula"] = f_str
             formulas[ah_letter] = f_str
+
+        # Update in-memory formula cache for all products
+        update_sheet_formulas(formulas)
 
         logger.info(
             "Direct Sheet Formulas read & remembered from starting row %s: "
