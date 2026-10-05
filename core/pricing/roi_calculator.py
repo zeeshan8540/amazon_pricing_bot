@@ -409,6 +409,8 @@ def calculate_pricing_metrics(prime_cost: float, current_sc_price: float, weight
         "qty": 1,
         "revenue": price,
         "total_landed_cost": total_cost,
+        "net_revenue": price * (1.0 - fee_pct),
+        "payout": price * (1.0 - fee_pct),
     }
 
     # Dynamically inject every mapped column into eval_ctx
@@ -426,6 +428,13 @@ def calculate_pricing_metrics(prime_cost: float, current_sc_price: float, weight
             eval_ctx.setdefault(col_let, weight_lbs)
         elif role in ("landed_cost", "totalcost"):
             eval_ctx.setdefault(col_let, total_cost)
+        elif role in ("net_revenue", "payout", "net_payout"):
+            eval_ctx.setdefault(col_let, price * (1.0 - fee_pct))
+        elif role in ("amazon_fee", "fee"):
+            eval_ctx.setdefault(col_let, fee_pct)
+
+    eval_ctx.setdefault("P", fee_pct)
+    eval_ctx.setdefault("Q", price * (1.0 - fee_pct))
 
     # Evaluate multi-pass spreadsheet dependency graph in memory
     evaluated_row = evaluate_universal_sheet_row(formulas, eval_ctx)
@@ -513,19 +522,20 @@ def calculate_quantity_tier_roi(
 
     formulas = _CACHED_SHEET_FORMULAS
 
-    qty_col = get_col_letter("temp_qty") or "X"
-    price_col = get_col_letter("temp_price") or "Y"
-    tier_ship_col = get_col_letter("tier_shipping") or "Z"
-    tier_wt_col = get_col_letter("tier_weight") or "AA"
-    tier_rev_col = get_col_letter("tier_revenue") or "AB"
-    tier_dis_col = get_col_letter("tier_dis_price") or "AC"
-    tier_cost_col = get_col_letter("tier_cost") or "AD"
-    tier_tc_col = get_col_letter("tier_total_cost") or "AE"
-    tier_prof_col = get_col_letter("tier_profit") or "AF"
-    tier_off_col = get_col_letter("tier_pct_off") or "AG"
-    tier_roi_col = get_col_letter("roi") or "AH"
+    qty_col = get_col_letter("temp_qty")
+    price_col = get_col_letter("temp_price")
+    tier_ship_col = get_col_letter("tier_shipping")
+    tier_wt_col = get_col_letter("tier_weight")
+    tier_rev_col = get_col_letter("tier_revenue")
+    tier_dis_price_col = get_col_letter("tier_dis_price")
+    tier_dis_col = tier_dis_price_col
+    tier_cost_col = get_col_letter("tier_cost")
+    tier_tc_col = get_col_letter("tier_total_cost")
+    tier_prof_col = get_col_letter("tier_profit")
+    tier_off_col = get_col_letter("tier_pct_off")
+    tier_roi_col = get_col_letter("roi")
     profit_col = get_col_letter("profit") or tier_prof_col
-    margin_col = get_col_letter("margin") or "W"
+    margin_col = get_col_letter("margin")
 
     eval_ctx = {
         # Semantic variable names
@@ -550,6 +560,8 @@ def calculate_quantity_tier_roi(
         "fee_pct": fee_pct,
         "target_roi_frac": getattr(settings, "TARGET_ROI", 2.0) / 100.0,
         "roi": getattr(settings, "TARGET_ROI", 2.0) / 100.0,
+        "net_revenue": total_revenue * (1.0 - fee_pct),
+        "payout": total_revenue * (1.0 - fee_pct),
     }
 
     # Dynamically map all active column positions
@@ -583,8 +595,16 @@ def calculate_quantity_tier_roi(
             eval_ctx.setdefault(col_let, unit_cost + calculate_shipping_cost(weight, unit_cost))
         elif role == "tier_total_cost":
             eval_ctx.setdefault(col_let, tier_total_landed_cost)
+        elif role in ("net_revenue", "payout", "net_payout"):
+            eval_ctx.setdefault(col_let, total_revenue * (1.0 - fee_pct))
+        elif role in ("amazon_fee", "fee"):
+            eval_ctx.setdefault(col_let, fee_pct)
+        elif role == "tier_pct_off":
+            eval_ctx.setdefault(col_let, 0.0)
 
     # Standard fallback letter aliases so NO formula fails with NameError
+    eval_ctx.setdefault("P", fee_pct)
+    eval_ctx.setdefault("Q", unit_price * (1.0 - fee_pct))
     eval_ctx.setdefault("X", qty)
     eval_ctx.setdefault("Y", unit_price)
     eval_ctx.setdefault("Z", tier_shipping)
@@ -661,6 +681,11 @@ def calculate_quantity_tier_roi(
 
     tier_roi_pct = raw_tier_roi
 
+    tier_pct_off = 0.0
+    if tier_off_col in evaluated_row:
+        raw_off = evaluated_row[tier_off_col]
+        tier_pct_off = raw_off * 100.0 if abs(raw_off) < 1.0 and raw_off != 0.0 else raw_off
+
     return {
         "quantity": qty,
         "total_revenue": round(total_revenue, 2),
@@ -668,6 +693,7 @@ def calculate_quantity_tier_roi(
         "tier_profit": round(tier_profit, 2),
         "tier_roi_pct": round(tier_roi_pct, 2),
         "tier_margin_pct": round(tier_margin_pct, 2),
+        "tier_pct_off": round(tier_pct_off, 2),
         "computed_roi_pct": round(tier_roi_pct, 2),
         "computed_margin_pct": round(tier_margin_pct, 2),
         "remembered_formula": tier_roi_formula or f"={tier_roi_col}",
