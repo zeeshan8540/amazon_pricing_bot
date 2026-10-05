@@ -20,13 +20,13 @@ def clean_seller_name(val: str) -> str:
     if not val:
         return "Amazon"
     text = re.sub(r"\s+", " ", str(val)).strip()
-    text = re.sub(r"^Sold by\s+", "", text, flags=re.I)
-    text = re.sub(r"^Ships from and sold by\s+", "", text, flags=re.I)
-    text = re.sub(r"\s+and Fulfilled by Amazon.*$", "", text, flags=re.I)
-    text = re.sub(r"\s+Seller Credentials:.*$", "", text, flags=re.I)
+    text = re.sub(r"^(?:ships from and )?sold by[:\s]+", "", text, flags=re.I)
+    text = re.sub(r"^seller[:\s]+", "", text, flags=re.I)
+    text = re.sub(r"\s+(?:and )?fulfilled by.*$", "", text, flags=re.I)
+    text = re.sub(r"\s+seller credentials:.*$", "", text, flags=re.I)
     if "(" in text:
         text = text.split("(")[0].strip()
-    return text.strip().rstrip(".")
+    return text.strip().strip(".:;,")
 
 
 def money_to_float(value: str):
@@ -689,6 +689,10 @@ class BusinessPrimeScraper:
                 except Exception:
                     continue
 
+            # Read main page Buy Box data first
+            main_data = self.extract_offer_data()
+            main_seller = main_data.get("seller", "")
+
             # 2. Extract Qty 1 base offer
             if is_side_sheet:
                 offers = self.driver.find_elements(By.CSS_SELECTOR, "#aod-pinned-offer, #aod-offer")
@@ -705,20 +709,37 @@ class BusinessPrimeScraper:
                             break
                     except Exception:
                         continue
-                base_seller = "Amazon"
-                for s_sel in ["#aod-offer-soldBy a", "#aod-offer-soldBy", "[id*='soldBy']"]:
+                base_seller = ""
+                for s_sel in [
+                    "a[href*='seller=']",
+                    "#aod-pinned-offer-soldBy a",
+                    "#aod-offer-soldBy a",
+                    "#aod-pinned-offer-soldBy",
+                    "#aod-offer-soldBy",
+                    "[id*='soldBy'] a",
+                    "[id*='soldBy'] span",
+                    "[id*='soldBy']",
+                    "#sellerProfileTriggerId",
+                    "[id*='merchant']"
+                ]:
                     try:
                         s_el = first_offer.find_element(By.CSS_SELECTOR, s_sel)
                         text = s_el.get_attribute("textContent").strip()
                         if text:
-                            base_seller = clean_seller_name(text)
-                            break
+                            cleaned = clean_seller_name(text)
+                            if cleaned and cleaned.lower() not in ("sold by", "seller", "amazon"):
+                                base_seller = cleaned
+                                break
                     except Exception:
                         continue
+                if not base_seller or base_seller.lower() == "amazon":
+                    if main_seller and main_seller.lower() != "amazon":
+                        base_seller = main_seller
+                    elif not base_seller:
+                        base_seller = "Amazon"
             else:
-                base_data = self.extract_offer_data()
-                base_price = base_data.get("price", 0.0)
-                base_seller = base_data.get("seller", "Amazon")
+                base_price = main_data.get("price", 0.0)
+                base_seller = main_seller or "Amazon"
 
             if base_price <= 0.0:
                 base_price = parse_base_price(self.driver.page_source)

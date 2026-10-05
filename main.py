@@ -1234,7 +1234,13 @@ def main():
                     if observations:
                         first_obs = observations[0]
                         first_seller = str(first_obs.get("seller") or scrape_res.get("seller") or "")
-                        if first_obs.get("qty", 1) == 1 and is_own_seller(first_seller):
+                        logger.info(f"Row {row_idx}: Scraped BuyBox offer on Qty 1: Price ${scraped_price:.2f}, Seller: '{first_seller}'")
+                        own_match = is_own_seller(first_seller)
+                        # Also check if current SC price matches scraped price to prevent self-undercutting
+                        if not own_match and current_sc_price > 0 and abs(current_sc_price - scraped_price) < 0.01:
+                            own_match = True
+                            first_seller = get_own_seller_name() or first_seller
+                        if first_obs.get("qty", 1) == 1 and own_match:
                             is_buybox_qty1 = True
                             own_label = get_own_seller_name() or "Our store"
                             logger.info(f"Row {row_idx}: {own_label} is BuyBox seller on 1 quantity ({first_seller}).")
@@ -1410,9 +1416,10 @@ def main():
                     if non_own_qty1:
                         lowest_comp = min(non_own_qty1, key=lambda x: float(x.get("price", 999999)))
                         target_scraped_price = float(lowest_comp["price"])
-                        # own_seller_win controls pricing logic (False = undercut competitors);
-                        # is_buybox_qty1 (set by scraper) controls the Column I BuyBox status.
-                        own_seller_win = False
+                        if current_sc_price > 0 and abs(current_sc_price - target_scraped_price) < 0.01 and (is_buybox_qty1 or is_own_seller(lowest_comp.get("seller", ""))):
+                            own_seller_win = True
+                        else:
+                            own_seller_win = False
                     else:
                         target_scraped_price = scraped_price
                         own_seller_win = is_buybox_qty1

@@ -154,6 +154,8 @@ def clean_excel_formula(formula: str) -> str:
         expr = expr[1:].strip()
     # Strip row numbers attached to column letters (e.g. S1282 -> S, AC1282 -> AC, Q1282 -> Q)
     expr = re.sub(r'([A-Za-z]+)\d+', r'\1', expr)
+    # Convert percentages e.g. 15% -> (15/100.0) or 0.15 for Python eval compatibility
+    expr = re.sub(r'(\d+(?:\.\d+)?)%', r'(/100.0)', expr)
     return expr
 
 def evaluate_universal_sheet_row(
@@ -177,6 +179,21 @@ def evaluate_universal_sheet_row(
                 tot += float(a or 0.0)
         return tot
 
+    def excel_and(*args):
+        return all(bool(x) for x in args)
+
+    def excel_or(*args):
+        return any(bool(x) for x in args)
+
+    def excel_not(x):
+        return not bool(x)
+
+    def excel_concat(*args):
+        return "".join(str(x) for x in args)
+
+    def excel_iferror(val, alt=0.0):
+        return val if val is not None else alt
+
     scope: Dict[str, Any] = {
         "math": math,
         "min": min,
@@ -185,8 +202,18 @@ def evaluate_universal_sheet_row(
         "abs": abs,
         "IF": excel_if,
         "if": excel_if,
+        "AND": excel_and,
+        "and": excel_and,
+        "OR": excel_or,
+        "or": excel_or,
+        "NOT": excel_not,
+        "not": excel_not,
         "SUM": excel_sum,
         "sum": excel_sum,
+        "CONCAT": excel_concat,
+        "concat": excel_concat,
+        "IFERROR": excel_iferror,
+        "iferror": excel_iferror,
     }
     for k, v in (initial_values or {}).items():
         if isinstance(v, (int, float)):
@@ -249,12 +276,23 @@ def evaluate_sheet_formula(formula: str, context: Dict[str, Any], default_val: f
     if not expr:
         return default_val
 
+    def _excel_if(cond, true_val, false_val=0.0): return true_val if cond else false_val
+    def _excel_and(*args): return all(bool(x) for x in args)
+    def _excel_or(*args): return any(bool(x) for x in args)
+    def _excel_not(x): return not bool(x)
+    def _excel_sum(*args): return sum(float(x or 0.0) for x in args)
+
     safe_dict = {
         "math": math,
         "min": min,
         "max": max,
         "round": round,
         "abs": abs,
+        "IF": _excel_if, "if": _excel_if,
+        "AND": _excel_and, "and": _excel_and,
+        "OR": _excel_or, "or": _excel_or,
+        "NOT": _excel_not, "not": _excel_not,
+        "SUM": _excel_sum, "sum": _excel_sum,
     }
     safe_dict.update(context)
 
