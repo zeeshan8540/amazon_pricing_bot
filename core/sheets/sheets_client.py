@@ -87,6 +87,7 @@ class SheetsClient:
             spreadsheet = self.client.open_by_key(self.spreadsheet_id)
             self.sheet = spreadsheet.worksheet(self.sheet_name)
             logger.info(f"Connected to sheet: '{self.sheet_name}' in spreadsheet: {self.spreadsheet_id}")
+            self.fetch_sheet_headers()
         except SpreadsheetNotFound:
             logger.error(f"Spreadsheet ID {self.spreadsheet_id} not found or not accessible with this service account.")
             raise
@@ -367,11 +368,24 @@ class SheetsClient:
         # Resolve column letters dynamically from the user's active column mapping
         p_letter = index_to_col_letter(get_col_idx("price"))
         c_letter = index_to_col_letter(get_col_idx("cost"))
+        ship_letter = index_to_col_letter(get_col_idx("shipping"))
         s_letter = index_to_col_letter(get_col_idx("landed_cost") or (get_col_idx("cost") + 1))
+        base_profit_letter = index_to_col_letter(get_col_idx("profit"))
         u_letter = index_to_col_letter(get_col_idx("base_roi"))
-        af_letter = index_to_col_letter(get_col_idx("profit"))
-        ag_letter = index_to_col_letter(get_col_idx("margin"))
-        ah_letter = index_to_col_letter(get_col_idx("roi"))
+        margin_letter = index_to_col_letter(get_col_idx("margin"))
+
+        # Quantity Discount Tier columns
+        tier_qty_letter = index_to_col_letter(get_col_idx("temp_qty"))
+        tier_unit_price_letter = index_to_col_letter(get_col_idx("temp_price"))
+        tier_ship_letter = index_to_col_letter(get_col_idx("tier_shipping"))
+        tier_rev_letter = index_to_col_letter(get_col_idx("tier_revenue"))
+        tier_dis_price_letter = index_to_col_letter(get_col_idx("tier_dis_price"))
+        tier_cost_letter = index_to_col_letter(get_col_idx("tier_cost"))
+        tier_total_cost_letter = index_to_col_letter(get_col_idx("tier_total_cost"))
+        tier_profit_letter = index_to_col_letter(get_col_idx("tier_profit"))
+        tier_pct_off_letter = index_to_col_letter(get_col_idx("tier_pct_off"))
+        roi_letter = index_to_col_letter(get_col_idx("roi"))
+        ah_letter = roi_letter
 
         target_roi_pct = getattr(settings, "TARGET_ROI", 2.0)
         referral_fee_pct = getattr(settings, "AMAZON_REFERRAL_FEE_PCT", 15.0)
@@ -412,18 +426,22 @@ class SheetsClient:
                                 elif col_char == s_letter:
                                     formulas[f"{s_letter}_landed_cost"] = val_str
                                     formulas["landed_cost_formula"] = val_str
-                                elif col_char == ah_letter:
-                                    formulas[f"{ah_letter}_tier_roi"] = val_str
+                                elif col_char == roi_letter:
+                                    formulas[f"{roi_letter}_tier_roi"] = val_str
                                     formulas["tier_roi_formula"] = val_str
-                                elif col_char == af_letter:
-                                    formulas[f"{af_letter}_profit"] = val_str
+                                elif col_char == base_profit_letter:
+                                    formulas[f"{base_profit_letter}_profit"] = val_str
                                     formulas["profit_formula"] = val_str
-                                elif col_char == ag_letter:
-                                    formulas[f"{ag_letter}_margin"] = val_str
+                                elif col_char == margin_letter:
+                                    formulas[f"{margin_letter}_margin"] = val_str
                                     formulas["margin_formula"] = val_str
+                                elif col_char == tier_profit_letter:
+                                    formulas[f"{tier_profit_letter}_tier_profit"] = val_str
+                                elif col_char == tier_pct_off_letter:
+                                    formulas[f"{tier_pct_off_letter}_tier_pct_off"] = val_str
 
                     # If we found at least base_roi and tier_roi, break
-                    if (u_letter in formulas or "base_roi_formula" in formulas) and (ah_letter in formulas or "tier_roi_formula" in formulas):
+                    if (u_letter in formulas or "base_roi_formula" in formulas) and (roi_letter in formulas or "tier_roi_formula" in formulas):
                         break
                 except Exception as row_err:
                     logger.debug("Candidate row %s formula check skipped: %s", r, row_err)
@@ -441,8 +459,8 @@ class SheetsClient:
                 elif d_col == u_letter:
                     formulas[f"{u_letter}_base_roi"] = d_formula
                     formulas["base_roi_formula"] = d_formula
-                elif d_col == ah_letter:
-                    formulas[f"{ah_letter}_tier_roi"] = d_formula
+                elif d_col in (roi_letter, ah_letter):
+                    formulas[f"{roi_letter}_tier_roi"] = d_formula
                     formulas["tier_roi_formula"] = d_formula
 
         # Verify against persistent formula database and restore if API was blank
@@ -481,49 +499,67 @@ class SheetsClient:
             formulas[p_letter] = f_str
 
         if not formulas.get(f"{s_letter}_landed_cost") and not formulas.get("landed_cost_formula"):
-            f_str = f"={c_letter}{sample_row}+shipping"
+            f_str = f"={c_letter}{sample_row}+{ship_letter}{sample_row}" if ship_letter else f"={c_letter}{sample_row}"
             formulas[f"{s_letter}_landed_cost"] = f_str
             formulas["landed_cost_formula"] = f_str
             formulas[s_letter] = f_str
 
+        if not formulas.get(f"{base_profit_letter}_profit") and not formulas.get("profit_formula"):
+            f_str = f"={p_letter}{sample_row}*(1-{fee_decimal})-{s_letter}{sample_row}"
+            formulas[f"{base_profit_letter}_profit"] = f_str
+            formulas["profit_formula"] = f_str
+            formulas[base_profit_letter] = f_str
+
         if not formulas.get(f"{u_letter}_base_roi") and not formulas.get("base_roi_formula"):
-            f_str = f"=({p_letter}{sample_row}*(1-{fee_decimal})-{s_letter}{sample_row})/{s_letter}{sample_row}"
+            f_str = f"={base_profit_letter}{sample_row}/{s_letter}{sample_row}"
             formulas[f"{u_letter}_base_roi"] = f_str
             formulas["base_roi_formula"] = f_str
             formulas[u_letter] = f_str
 
-        if not formulas.get(f"{af_letter}_profit") and not formulas.get("profit_formula"):
-            f_str = f"={p_letter}{sample_row}*(1-{fee_decimal})-{s_letter}{sample_row}"
-            formulas[f"{af_letter}_profit"] = f_str
-            formulas["profit_formula"] = f_str
-            formulas[af_letter] = f_str
-
-        if not formulas.get(f"{ag_letter}_margin") and not formulas.get("margin_formula"):
-            f_str = f"={af_letter}{sample_row}/{p_letter}{sample_row}"
-            formulas[f"{ag_letter}_margin"] = f_str
+        if not formulas.get(f"{margin_letter}_margin") and not formulas.get("margin_formula"):
+            f_str = f"={base_profit_letter}{sample_row}/{p_letter}{sample_row}"
+            formulas[f"{margin_letter}_margin"] = f_str
             formulas["margin_formula"] = f_str
-            formulas[ag_letter] = f_str
+            formulas[margin_letter] = f_str
 
-        if not formulas.get(f"{ah_letter}_tier_roi") and not formulas.get("tier_roi_formula"):
-            f_str = f"=(AC{sample_row}-AD{sample_row})/AC{sample_row}"
-            formulas[f"{ah_letter}_tier_roi"] = f_str
+        if tier_total_cost_letter and not formulas.get(tier_total_cost_letter):
+            formulas[tier_total_cost_letter] = f"={tier_ship_letter}{sample_row}+{tier_cost_letter}{sample_row}"
+
+        if tier_profit_letter and not formulas.get(tier_profit_letter):
+            formulas[tier_profit_letter] = f"=({tier_dis_price_letter}{sample_row}*(1-{fee_decimal}))-{tier_total_cost_letter}{sample_row}"
+
+        if tier_pct_off_letter and not formulas.get(tier_pct_off_letter):
+            formulas[tier_pct_off_letter] = f"=({tier_rev_letter}{sample_row}-{tier_dis_price_letter}{sample_row})/{tier_rev_letter}{sample_row}"
+
+        if not formulas.get(f"{roi_letter}_tier_roi") and not formulas.get("tier_roi_formula"):
+            f_str = f"={tier_profit_letter}{sample_row}/{tier_total_cost_letter}{sample_row}"
+            formulas[f"{roi_letter}_tier_roi"] = f_str
             formulas["tier_roi_formula"] = f_str
-            formulas[ah_letter] = f_str
+            formulas[roi_letter] = f_str
 
         # Update in-memory formula cache for all products
         update_sheet_formulas(formulas)
 
         logger.info(
             "Direct Sheet Formulas read & remembered from starting row %s: "
-            "Target Price (%s): '%s' | Landed Cost (%s): '%s' | Base ROI (%s): '%s' | Tier ROI (%s): '%s'",
+            "Target Price (%s): '%s' | Total Cost (%s): '%s' | Base Profit (%s): '%s' | Base ROI (%s): '%s' | "
+            "Tier Total Cost (%s): '%s' | Tier Profit (%s): '%s' | %%age OFF (%s): '%s' | Tier ROI (%s): '%s'",
             sample_row,
             p_letter,
-            formulas.get(f"{p_letter}_base_price") or formulas.get(p_letter) or "N/A",
+            formulas.get(p_letter) or "N/A",
             s_letter,
-            formulas.get(f"{s_letter}_landed_cost") or formulas.get(s_letter) or "N/A",
+            formulas.get(s_letter) or "N/A",
+            base_profit_letter,
+            formulas.get(base_profit_letter) or "N/A",
             u_letter,
-            formulas.get(f"{u_letter}_base_roi") or formulas.get(u_letter) or "N/A",
-            ah_letter,
-            formulas.get(f"{ah_letter}_tier_roi") or formulas.get(ah_letter) or "N/A",
+            formulas.get(u_letter) or "N/A",
+            tier_total_cost_letter,
+            formulas.get(tier_total_cost_letter) or "N/A",
+            tier_profit_letter,
+            formulas.get(tier_profit_letter) or "N/A",
+            tier_pct_off_letter,
+            formulas.get(tier_pct_off_letter) or "N/A",
+            roi_letter,
+            formulas.get(roi_letter) or "N/A",
         )
         return formulas
