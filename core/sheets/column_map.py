@@ -315,10 +315,14 @@ def load_column_mappings(mappings_input: Any = None) -> Dict[str, int]:
             candidate_formula = ""
             for text_val in [field_name, notes]:
                 text_clean = str(text_val).strip()
+                # Skip non-formulas and UI/notes text like "In-app custom mapping"
+                if not text_clean or any(token in text_clean.lower() for token in ["in-app", "custom mapping"]):
+                    continue
                 if text_clean.startswith("="):
-                    candidate_formula = text_clean
-                    break
-                elif any(op in text_clean for op in ["*", "/", "+", "-"]) and re.search(r'\b[A-Za-z]+\d*\b', text_clean):
+                    if not any(token in text_clean.lower() for token in ["in-app", "custom mapping"]):
+                        candidate_formula = text_clean
+                        break
+                elif any(op in text_clean for op in ["*", "/", "+", "-"]) and re.search(r'\b[A-Za-z]+\d+\b', text_clean):
                     candidate_formula = f"={text_clean}"
                     break
             if candidate_formula and col_letter:
@@ -391,6 +395,11 @@ def load_column_mappings_from_headers(headers: List[str]) -> Dict[str, int]:
                 ACTIVE_COL_POSITIONS["weight"] = col_idx
             elif cleaned_str in ("price", "baseprice", "targetprice", "scprice", "amazonprice"):
                 ACTIVE_COL_POSITIONS["price"] = col_idx
+            elif cleaned_str in ("amazonfees", "amazonfee", "referralfee", "fees", "fee", "netrevenue", "netpayout", "payout"):
+                if "amazon_fee" not in ACTIVE_COL_POSITIONS:
+                    ACTIVE_COL_POSITIONS["amazon_fee"] = col_idx
+                else:
+                    ACTIVE_COL_POSITIONS["net_revenue"] = col_idx
             elif cleaned_str in ("shipping", "shippingcost", "shipcost"):
                 ACTIVE_COL_POSITIONS["shipping"] = col_idx
             elif cleaned_str in ("cost", "unitcost", "sourcecost", "buycost"):

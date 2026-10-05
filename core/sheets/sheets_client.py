@@ -450,7 +450,7 @@ class SheetsClient:
         # Inject any direct formulas defined by the user in column mapping configuration
         direct_map_formulas = get_direct_column_formulas()
         for d_col, d_formula in direct_map_formulas.items():
-            if d_formula:
+            if d_formula and "in-app" not in d_formula.lower() and "custom mapping" not in d_formula.lower():
                 formulas[d_col] = d_formula
                 if d_col == base_price_col:
                     formulas[f"{base_price_col}_base_price"] = d_formula

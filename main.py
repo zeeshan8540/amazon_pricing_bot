@@ -36,6 +36,7 @@ from core.pricing.quantity_runs import (
     choose_roi_candidate,
     group_quantity_observations,
     is_own_seller,
+    get_own_seller_name,
 )
 from core.seller_central.update_listing import SellerCentralUpdater
 from state.checkpoint import init_run_id, load_checkpoint, save_checkpoint
@@ -1235,12 +1236,14 @@ def main():
                         first_seller = str(first_obs.get("seller") or scrape_res.get("seller") or "")
                         if first_obs.get("qty", 1) == 1 and is_own_seller(first_seller):
                             is_buybox_qty1 = True
-                            logger.info(f"Row {row_idx}: Mega Mercato is BuyBox seller on 1 quantity ({first_seller}).")
+                            own_label = get_own_seller_name() or "Our store"
+                            logger.info(f"Row {row_idx}: {own_label} is BuyBox seller on 1 quantity ({first_seller}).")
 
                         for obs in observations:
                             if obs.get("qty", 1) > 1 and is_own_seller(obs.get("seller", "")):
                                 has_mega_discounts = True
-                                logger.info(f"Row {row_idx}: Quantity discounts are on Mega Mercato for Qty {obs.get('qty')}.")
+                                own_label = get_own_seller_name() or "Our store"
+                                logger.info(f"Row {row_idx}: Quantity discounts are on {own_label} for Qty {obs.get('qty')}.")
                                 break
 
                     sync_sheet_stock_status(
@@ -1510,7 +1513,7 @@ def main():
                         price_to_push = current_sc_price
                         reason = (
                             f"Keep Standard Price at ${current_sc_price:.2f}; remove "
-                            "Mega Mercato quantity discount(s) below 2% ROI"
+                            f"{get_own_seller_name() or 'Our store'} quantity discount(s) below 2% ROI"
                         )
                         if b2b_results:
                             reason += (

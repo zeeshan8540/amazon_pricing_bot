@@ -48,6 +48,7 @@ class Settings:
 
     # Pricing Rules / Defaults
     DRY_RUN = os.getenv("DRY_RUN", "True").lower() in ("true", "1", "yes")
+    OWN_SELLER_NAME = os.getenv("OWN_SELLER_NAME", "").strip()
     TARGET_ROI = float(os.getenv("TARGET_ROI", os.getenv("TARGET_ROI_PERCENT", 2.0)))
     MIN_MARGIN = float(os.getenv("MIN_MARGIN", os.getenv("MINIMUM_MARGIN_PERCENT", 1.6)))
     AMAZON_REFERRAL_FEE_PCT = float(os.getenv("AMAZON_REFERRAL_FEE_PCT", os.getenv("REFERRAL_FEE_PERCENT", 15.0)))

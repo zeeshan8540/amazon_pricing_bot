@@ -87,7 +87,8 @@ def evaluate_pricing_decision(
                 f"updating to exactly 2.0% ROI floor price ${target_price:.2f}."
             )
             return "UPDATE", reason, target_price
-        return "SKIP", f"Buy Box is Mega Mercato (our account); keeping current price ${current_price:.2f} (ROI {current_roi:.2f}%)", current_price
+        own_label = os.getenv("OWN_SELLER_NAME", "").strip() or "our account"
+        return "SKIP", f"Buy Box is {own_label}; keeping current price ${current_price:.2f} (ROI {current_roi:.2f}%)", current_price
 
     # 5. If competitor price exists
     if scraped_competitor_price > 0:

@@ -1,15 +1,31 @@
-﻿import os
-import os
-import os
-import os
-import os
-import os
+import re
 import os
 from typing import Any, Dict, List
 
 
+def get_own_seller_name() -> str:
+    try:
+        from config import settings
+        val = os.getenv("OWN_SELLER_NAME") or getattr(settings, "OWN_SELLER_NAME", "") or ""
+    except Exception:
+        val = os.getenv("OWN_SELLER_NAME", "")
+    return str(val or "").strip()
+
+
 def is_own_seller(seller: str) -> bool:
-    return os.getenv("OWN_SELLER_NAME", "Mega Mercato").strip().lower() in str(seller or "").lower()
+    own = get_own_seller_name()
+    if not own:
+        own = "Mega Mercato"
+    seller_str = str(seller or "").strip().lower()
+    if not seller_str:
+        return False
+    if seller_str.startswith("sold by "):
+        seller_str = seller_str[8:].strip()
+    clean_own = re.sub(r'[^a-z0-9]', '', own.lower())
+    clean_seller = re.sub(r'[^a-z0-9]', '', seller_str)
+    if not clean_own or not clean_seller:
+        return False
+    return clean_own in clean_seller or clean_seller in clean_own
 
 
 def group_quantity_observations(
