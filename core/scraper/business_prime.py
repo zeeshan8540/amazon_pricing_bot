@@ -24,8 +24,12 @@ def clean_seller_name(val: str) -> str:
     text = re.sub(r"^seller[:\s]+", "", text, flags=re.I)
     text = re.sub(r"\s+(?:and )?fulfilled by.*$", "", text, flags=re.I)
     text = re.sub(r"\s+seller credentials:.*$", "", text, flags=re.I)
+    text = re.sub(r"\s+(?:Returns|Return policy|Payment|Secure transaction|Ships from|Customer service|Details|Packaging).*$", "", text, flags=re.I)
     if "(" in text:
         text = text.split("(")[0].strip()
+    # Strip trailing rating text if parenthesized split wasn't applicable
+    text = re.sub(r"\s+\d+[\d,]*\s+ratings?.*$", "", text, flags=re.I)
+    text = re.sub(r"\s+\d+%.*$", "", text, flags=re.I)
     return text.strip().strip(".:;,")
 
 
@@ -464,6 +468,61 @@ class BusinessPrimeScraper:
 
         return "OK"
 
+    def expand_see_more_in_offer(self, offer_element) -> bool:
+        """If an AOD offer card has a collapsed 'See more' expander, click it to reveal seller details."""
+        if not offer_element:
+            return False
+        try:
+            # 1. Search for Amazon standard expander elements
+            selectors = [
+                ".a-expander-prompt",
+                "[data-action='a-expander-toggle']",
+                "a.a-expander-header",
+                "[id*='see-more' i]",
+                "[id*='show-more' i]",
+                "[id*='expander' i]",
+            ]
+            for sel in selectors:
+                try:
+                    for el in offer_element.find_elements(By.CSS_SELECTOR, sel):
+                        txt = (el.text or el.get_attribute("textContent") or "").strip().lower()
+                        if "see more" in txt or "show more" in txt:
+                            self.driver.execute_script("arguments[0].scrollIntoView({block: 'nearest'});", el)
+                            self.driver.execute_script("arguments[0].click();", el)
+                            time.sleep(0.4)
+                            return True
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+        # 2. JavaScript DOM walker search for any text node with 'see more'
+        try:
+            clicked = self.driver.execute_script(
+                """
+                const root = arguments[0];
+                if (!root) return false;
+                const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+                let node;
+                while (node = walker.nextNode()) {
+                  const text = (node.textContent || '').trim().toLowerCase();
+                  if (text === 'see more' || text === 'v see more' || text.startsWith('see more')) {
+                    const target = node.closest('a, button, [data-action], span') || node;
+                    target.click();
+                    return true;
+                  }
+                }
+                return false;
+                """,
+                offer_element,
+            )
+            if clicked:
+                time.sleep(0.4)
+                return True
+        except Exception:
+            pass
+        return False
+
     def extract_offer_data(self) -> Dict[str, Any]:
         """Extracts offer price, seller, and selected quantity from active buybox."""
         self.ensure_helpers()
@@ -709,11 +768,19 @@ class BusinessPrimeScraper:
                             break
                     except Exception:
                         continue
+                self.expand_see_more_in_offer(first_offer)
                 base_seller = ""
                 for s_sel in [
-                    "a[href*='seller=']",
-                    "#aod-pinned-offer-soldBy a",
+                    "#aod-offer-soldBy a[href*='seller=']",
+                    "#aod-offer-soldBy a[href*='/sp?']",
                     "#aod-offer-soldBy a",
+                    "#aod-pinned-offer-soldBy a[href*='seller=']",
+                    "#aod-pinned-offer-soldBy a",
+                    "a[href*='seller=']",
+                    "a[href*='/shops/']",
+                    "a[href*='/sp?seller=']",
+                    "[tabular-attribute-name='Sold by'] a",
+                    "[tabular-attribute-name='Sold by'] span",
                     "#aod-pinned-offer-soldBy",
                     "#aod-offer-soldBy",
                     "[id*='soldBy'] a",
@@ -727,7 +794,7 @@ class BusinessPrimeScraper:
                         text = s_el.get_attribute("textContent").strip()
                         if text:
                             cleaned = clean_seller_name(text)
-                            if cleaned and cleaned.lower() not in ("sold by", "seller", "amazon"):
+                            if cleaned and cleaned.lower() not in ("sold by", "seller", "amazon", "see more", "details", "see details"):
                                 base_seller = cleaned
                                 break
                     except Exception:
@@ -780,6 +847,7 @@ class BusinessPrimeScraper:
                         offers = self.driver.find_elements(By.CSS_SELECTOR, "#aod-pinned-offer, #aod-offer")
                         if offers:
                             fo = offers[0]
+                            self.expand_see_more_in_offer(fo)
                             p = 0.0
                             for p_sel in [".a-price .a-offscreen", ".a-price", ".a-color-price"]:
                                 try:
@@ -790,13 +858,33 @@ class BusinessPrimeScraper:
                                 except Exception:
                                     continue
                             s = "Amazon"
-                            for s_sel in ["#aod-offer-soldBy a", "#aod-offer-soldBy", "[id*='soldBy']"]:
+                            for s_sel in [
+                                "#aod-offer-soldBy a[href*='seller=']",
+                                "#aod-offer-soldBy a[href*='/sp?']",
+                                "#aod-offer-soldBy a",
+                                "#aod-pinned-offer-soldBy a[href*='seller=']",
+                                "#aod-pinned-offer-soldBy a",
+                                "a[href*='seller=']",
+                                "a[href*='/shops/']",
+                                "a[href*='/sp?seller=']",
+                                "[tabular-attribute-name='Sold by'] a",
+                                "[tabular-attribute-name='Sold by'] span",
+                                "#aod-pinned-offer-soldBy",
+                                "#aod-offer-soldBy",
+                                "[id*='soldBy'] a",
+                                "[id*='soldBy'] span",
+                                "[id*='soldBy']",
+                                "#sellerProfileTriggerId",
+                                "[id*='merchant']"
+                            ]:
                                 try:
                                     s_el = fo.find_element(By.CSS_SELECTOR, s_sel)
                                     t = s_el.get_attribute("textContent").strip()
                                     if t:
-                                        s = clean_seller_name(t)
-                                        break
+                                        c = clean_seller_name(t)
+                                        if c and c.lower() not in ("sold by", "seller", "amazon", "see more", "details", "see details"):
+                                            s = c
+                                            break
                                 except Exception:
                                     continue
                             price, seller = p, s

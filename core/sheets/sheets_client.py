@@ -425,8 +425,11 @@ class SheetsClient:
                                 elif col_char == base_landed_col:
                                     formulas[f"{base_landed_col}_landed_cost"] = val_str
                                     formulas["landed_cost_formula"] = val_str
-                                elif col_char == tier_roi_col:
-                                    formulas[f"{tier_roi_col}_tier_roi"] = val_str
+                                elif col_char == tier_pct_off_col or ("ac" in val_str.lower() and "ad" in val_str.lower() and "-" in val_str):
+                                    formulas[f"{col_char}_tier_pct_off"] = val_str
+                                    formulas["tier_pct_off_formula"] = val_str
+                                elif col_char == tier_roi_col or ("ag" in val_str.lower() and "af" in val_str.lower() and "/" in val_str):
+                                    formulas[f"{col_char}_tier_roi"] = val_str
                                     formulas["tier_roi_formula"] = val_str
                                 elif col_char == base_profit_col:
                                     formulas[f"{base_profit_col}_profit"] = val_str
@@ -436,8 +439,6 @@ class SheetsClient:
                                     formulas["margin_formula"] = val_str
                                 elif col_char == tier_profit_col:
                                     formulas[f"{tier_profit_col}_tier_profit"] = val_str
-                                elif col_char == tier_pct_off_col:
-                                    formulas[f"{tier_pct_off_col}_tier_pct_off"] = val_str
 
                     # If we found at least base_roi and tier_roi, break
                     if (base_roi_col in formulas or "base_roi_formula" in formulas) and (tier_roi_col in formulas or "tier_roi_formula" in formulas):

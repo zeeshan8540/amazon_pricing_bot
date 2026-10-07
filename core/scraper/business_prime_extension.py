@@ -66,6 +66,8 @@ class BusinessPrimeExtensionScraper:
             if price <= 0:
                 raise ValueError("invalid base price")
             seller = str(result.get("seller") or "Amazon").strip()[:200]
+            if not seller or seller.lower() in ("details", "see details", "unknown", "unknown seller"):
+                seller = "Amazon" 
             tiers = []
             for tier in result.get("b2b_tiers", [])[:5]:
                 qty = int(tier["qty"])
@@ -84,6 +86,8 @@ class BusinessPrimeExtensionScraper:
                 obs_qty = int(item["qty"])
                 obs_price = float(item["price"])
                 obs_seller = str(item.get("seller") or "Amazon").strip()[:200]
+                if not obs_seller or obs_seller.lower() in ("details", "see details", "unknown", "unknown seller"):
+                    obs_seller = "Amazon" 
                 if 1 <= obs_qty <= max_quantity and obs_price > 0:
                     observations.append({
                         "qty": obs_qty,

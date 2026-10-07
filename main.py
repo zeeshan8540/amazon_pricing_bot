@@ -1234,6 +1234,8 @@ def main():
                     if observations:
                         first_obs = observations[0]
                         first_seller = str(first_obs.get("seller") or scrape_res.get("seller") or "")
+                        if not first_seller or first_seller.lower() in ("details", "see details", "unknown", "unknown seller"):
+                            first_seller = "Amazon" 
                         logger.info(f"Row {row_idx}: Scraped BuyBox offer on Qty 1: Price ${scraped_price:.2f}, Seller: '{first_seller}'")
                         own_match = is_own_seller(first_seller)
                         # Also check if current SC price matches scraped price to prevent self-undercutting
@@ -1833,11 +1835,10 @@ def main():
                     current_sc_price = row["current_price"]
 
                     run_started_at = datetime.now()
-                    output_data = {
-                        "bot_run_date": run_started_at.strftime("%Y-%m-%d"),
-                        "bot_run_time": run_started_at.strftime("%H:%M:%S"),
-                        "decision_reason": "[Pass 2 Retry] ",
-                    }
+                    output_data = dict(row.get("output_data", {}) or {})
+                    output_data["bot_run_date"] = run_started_at.strftime("%Y-%m-%d")
+                    output_data["bot_run_time"] = run_started_at.strftime("%H:%M:%S")
+                    output_data["decision_reason"] = "[Pass 2 Retry] "
                     logger.info(f"--- [Pass 2 Retry] Row {row_idx} | ASIN: {asin} | Current SC Price: ${current_sc_price:.2f} ---")
 
                     try:
@@ -1901,26 +1902,31 @@ def main():
                                     current_sc_price,
                                     qty=seller_inventory_qty,
                                     eligible_tiers=eligible_tiers,
-                                    preserve_existing_discounts=True,
+                                    preserve_existing_discounts=(len(eligible_tiers) == 0),
                                     update_price=True,
                                     unit_cost=unit_cost,
                                     weight_lbs=weight,
                                     target_roi=getattr(settings, "TARGET_ROI", 2.0),
                                 )
                                 if up_res.get("status") == "SUCCESS":
-                                    output_data["update_status"] = "UPDATED"
+                                    output_data["update_status"] = "SUCCESS"
+                                    output_data["updated_result"] = "Updated"
+                                    output_data["error_message"] = ""
                                     output_data["decision_reason"] += "Pass 2 retry succeeded."
                                     output_data["seller_central_price_after"] = up_res.get("price_after", current_sc_price)
                                 else:
                                     output_data["update_status"] = "FAILED"
+                                    output_data["updated_result"] = "Not Updated"
                                     output_data["decision_reason"] += f"Pass 2 retry failed: {up_res.get('error_msg')}"
                         else:
                             output_data["update_status"] = "FAILED"
+                            output_data["updated_result"] = "Not Updated"
                             output_data["decision_reason"] += f"Pass 2 retry scrape failed: {scrape_res.get('error_msg')}"
 
                     except Exception as retry_exc:
                         logger.error(f"[Pass 2 Retry] Row {row_idx} failed: {retry_exc}")
                         output_data["update_status"] = "FAILED"
+                        output_data["updated_result"] = "Not Updated"
                         output_data["decision_reason"] += f"Pass 2 retry error: {retry_exc}"
 
                     row["output_data"] = output_data

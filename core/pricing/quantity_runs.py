@@ -12,20 +12,42 @@ def get_own_seller_name() -> str:
     return str(val or "").strip()
 
 
+import difflib
+
+
 def is_own_seller(seller: str) -> bool:
     own = get_own_seller_name()
     if not own:
         own = "Mega Mercato"
     seller_str = str(seller or "").strip().lower()
-    if not seller_str:
+    if not seller_str or seller_str in ("amazon", "details", "see details", "unknown", "unknown seller"):
         return False
     if seller_str.startswith("sold by "):
         seller_str = seller_str[8:].strip()
+    if seller_str.startswith("ships from "):
+        seller_str = seller_str[11:].strip()
+
     clean_own = re.sub(r'[^a-z0-9]', '', own.lower())
-    clean_seller = re.sub(r'[^a-z0-9]', '', seller_str)
+    clean_seller = re.sub(r'[^a-z0-9]', '', seller_str.lower())
     if not clean_own or not clean_seller:
         return False
-    return clean_own in clean_seller or clean_seller in clean_own
+
+    # 1. Exact or substring match (e.g. "bloomskins" in "bloomskinsllc")
+    if clean_own in clean_seller or clean_seller in clean_own:
+        return True
+
+    # 2. Plural-tolerant token matching (strip trailing 's' and corporate noise: LLC, Inc, Store...)
+    noise = {"llc", "inc", "corp", "corporation", "ltd", "limited", "co", "company", "store", "shop"}
+    o_words = [w.rstrip("s") for w in re.sub(r'[^a-z0-9 ]', '', own.lower()).split() if w not in noise]
+    s_words = [w.rstrip("s") for w in re.sub(r'[^a-z0-9 ]', '', seller_str.lower()).split() if w not in noise]
+    if o_words and s_words and o_words == s_words:
+        return True
+
+    # 3. Fuzzy similarity (tolerant to single-character differences like plural 's' in skin/skins)
+    if difflib.SequenceMatcher(None, clean_own, clean_seller).ratio() >= 0.85:
+        return True
+
+    return False
 
 
 def group_quantity_observations(
@@ -46,10 +68,13 @@ def group_quantity_observations(
         if qty < 1 or qty > max_quantity or price <= 0 or qty in seen_qty:
             continue
         seen_qty.add(qty)
+        seller_raw = str(item.get("seller") or "Amazon").strip() or "Amazon"
+        if seller_raw.lower() in ("details", "see details", "unknown", "unknown seller"):
+            seller_raw = "Amazon"
         cleaned.append({
             "qty": qty,
             "price": price,
-            "seller": str(item.get("seller") or "Amazon").strip() or "Amazon",
+            "seller": seller_raw,
         })
 
     groups = []

@@ -44,9 +44,14 @@ class SellerCentralNativeBridgeSession:
         for path in (self.job_path, self.result_path):
             try:
                 path.unlink()
-            except FileNotFoundError:
+            except OSError:
                 pass
         self.started_at = time.time()
+        import atexit
+        try:
+            atexit.register(self.stop)
+        except Exception:
+            pass
         logger.info(
             "Seller Central native bridge ready in %s", self.state_dir
         )
@@ -186,13 +191,11 @@ class SellerCentralNativeBridgeSession:
                     pass
 
     def stop(self):
-        if self.active_job_id:
-            current = self._read_json(self.job_path)
-            if current and current.get("id") == self.active_job_id:
-                try:
-                    self.job_path.unlink()
-                except FileNotFoundError:
-                    pass
+        try:
+            if self.job_path.exists():
+                self.job_path.unlink()
+        except OSError:
+            pass
         self.active_job_id = None
         logger.info("Seller Central native bridge stopped.")
 

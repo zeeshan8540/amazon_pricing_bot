@@ -13,16 +13,17 @@
     let seller = compact(value) || "";
     const soldByMatch = seller.match(/sold\s+by\s*:?[\s-]*(.+)/i);
     if (soldByMatch) seller = soldByMatch[1].trim();
-    seller = seller.split(/\s+(?:ships from|fulfilled by|returns|payment|condition)\b/i)[0].trim();
+    seller = seller.split(/\s+(?:ships from|fulfilled by|returns|payment|condition|details)\b/i)[0].trim();
     if (seller.includes("(")) seller = seller.split("(")[0].trim();
     seller = seller.replace(/\.$/, "").trim();
     if (/^(amazon(?:\.com)?|amazon services)$/i.test(seller)) return "Amazon";
+    if (/^(details|see details|more details|return policy|customer service|learn more|terms)$/i.test(seller)) return "";
     return seller;
   }
 
   function sellerFromSoldByText(value) {
     const raw = String(value || "").replace(/\r/g, "");
-    const lineMatch = raw.match(/sold\s+by\s*:?[ \t]*\n?[ \t]*([^\n|]+)/i);
+    const lineMatch = raw.match(/sold\s+by\s*:?[ \t]*\n?[ \t]*([^\n|.]+)/i);
     return lineMatch ? cleanSeller(lineMatch[1]) : "";
   }
 
@@ -51,21 +52,62 @@
     return 0;
   }
 
+  async function expandOfferDetails(root) {
+    if (!root) return;
+    try {
+      const expanders = root.querySelectorAll(
+        '.a-expander-prompt, [data-action="a-expander-toggle"], a.a-expander-header, [id*="see-more" i], [id*="show-more" i]'
+      );
+      for (const el of expanders) {
+        const text = (el.textContent || '').trim().toLowerCase();
+        if (text.includes('see more') || text.includes('show more')) {
+          el.click();
+          await sleep(350);
+          return;
+        }
+      }
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+      let node;
+      while ((node = walker.nextNode())) {
+        const text = (node.textContent || '').trim().toLowerCase();
+        if (text === 'see more' || text === 'v see more' || text.startsWith('see more')) {
+          const target = node.closest('a, button, [data-action], span') || node;
+          target.click();
+          await sleep(350);
+          return;
+        }
+      }
+    } catch (_) {}
+  }
+
   function activeSeller(root = document) {
     const directSeller = firstVisible([
       "#aod-offer-soldBy a[href*='seller']",
+      "#aod-offer-soldBy a[href*='/sp?']",
       "#aod-offer-soldBy a",
+      "#aod-pinned-offer-soldBy a[href*='seller']",
+      "#aod-pinned-offer-soldBy a",
+      "[id*='aod-offer-soldBy'] a[href*='seller']",
+      "[id*='aod-offer-soldBy'] a[href*='/sp?']",
       "[id*='aod-offer-soldBy'] a",
       "a[id*='sellerProfileTriggerId']", "#sellerProfileTriggerId",
       "a[href*='/sp?seller=']",
-      "#merchant-info a[href*='seller']", "#merchant-info a",
+      "a[href*='seller=']",
+      "a[href*='/shops/']",
+      "[tabular-attribute-name='Sold by'] a",
+      "[tabular-attribute-name='Sold by'] span",
+      "#merchant-info a[href*='seller']",
+      "#merchant-info a[href*='/sp?']",
+      "#merchant-info a[id*='seller']",
       "#tabular-buybox [data-behavior='delivery-options-merchant-name']",
       "#tabular-buybox-container .tabular-buybox-text",
     ], root);
     const directName = cleanSeller(
       directSeller?.innerText || directSeller?.textContent
     );
-    if (directName) return directName;
+    if (directName && !/^(details|see details|unknown|unknown seller)$/i.test(directName)) {
+      return directName;
+    }
 
     const sellerContainers = [
       "#aod-offer-soldBy", "[id*='aod-offer-soldBy']",
@@ -78,7 +120,9 @@
         const name = sellerFromSoldByText(
           element.innerText || element.textContent
         );
-        if (name) return name;
+        if (name && !/^(details|see details|unknown|unknown seller)$/i.test(name)) {
+          return name;
+        }
       }
     }
 
@@ -92,7 +136,9 @@
       ]) {
         const match = source.match(pattern);
         const name = cleanSeller(match?.[1]);
-        if (name) return name;
+        if (name && !/^(details|see details|unknown|unknown seller)$/i.test(name)) {
+          return name;
+        }
       }
     }
 
@@ -217,6 +263,7 @@
     if (sidePanel) {
       let firstOffer = document.querySelector("#aod-pinned-offer, #aod-offer");
       if (!firstOffer) return {status: "FAILED", error_msg: "Empty offers panel"};
+      await expandOfferDetails(firstOffer);
       basePrice = activePrice(firstOffer);
       baseSeller = activeSeller(firstOffer);
       if (!(basePrice > 0)) return {status: "FAILED", error_msg: "Base price not found in offers panel"};
@@ -230,6 +277,7 @@
         await enterQuantity(input, qty);
         firstOffer = document.querySelector("#aod-pinned-offer, #aod-offer");
         if (firstOffer) {
+          await expandOfferDetails(firstOffer);
           const price = activePrice(firstOffer);
           const seller = activeSeller(firstOffer);
           if (price > 0) observations.push({qty, price, seller});

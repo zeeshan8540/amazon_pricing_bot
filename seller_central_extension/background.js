@@ -31,47 +31,89 @@ async function getTab(url) {
   if (stored.sellerCentralTabId) {
     try {
       const tab = await chrome.tabs.get(stored.sellerCentralTabId);
-      await chrome.tabs.update(tab.id, {url, active: true});
-      return tab.id;
+      if (tab) {
+        await chrome.tabs.update(tab.id, {url, active: true});
+        return tab.id;
+      }
     } catch (_error) {
       await chrome.storage.local.remove("sellerCentralTabId");
     }
   }
   const tabs = await chrome.tabs.query({url: "https://sellercentral.amazon.com/*"});
-  if (tabs.length === 1) {
-    await chrome.storage.local.set({sellerCentralTabId: tabs[0].id});
-    await chrome.tabs.update(tabs[0].id, {url, active: true});
-    return tabs[0].id;
+  if (tabs.length >= 1) {
+    // Prefer any non-Seller-University tab
+    const validTabs = tabs.filter(t => !String(t.url || "").includes("/learn/") && !String(t.url || "").includes("university"));
+    const chosen = validTabs[0] || tabs[0];
+    await chrome.storage.local.set({sellerCentralTabId: chosen.id});
+    await chrome.tabs.update(chosen.id, {url, active: true});
+    // Close any stray Seller University tabs to keep browser clean
+    for (const t of tabs) {
+      if (t.id !== chosen.id && (String(t.url || "").includes("/learn/") || String(t.url || "").includes("university"))) {
+        try { await chrome.tabs.remove(t.id); } catch (_) {}
+      }
+    }
+    return chosen.id;
   }
   const tab = await chrome.tabs.create({url, active: true});
   await chrome.storage.local.set({sellerCentralTabId: tab.id});
   return tab.id;
 }
 
-function waitForTab(tabId, timeoutMs = 60000) {
+function waitForTab(tabId, expectedUrl = null, timeoutMs = 60000) {
   return new Promise((resolve, reject) => {
     let timeout;
+    let navStarted = false;
     const cleanup = () => {
       clearTimeout(timeout);
       chrome.tabs.onUpdated.removeListener(listener);
     };
-    const listener = (id, change) => {
-      if (id === tabId && change.status === "complete") {
+    const listener = (id, change, tab) => {
+      if (id !== tabId) return;
+      if (change.status === "loading") {
+        navStarted = true;
+      }
+      if (change.status === "complete") {
+        if (expectedUrl && tab?.url) {
+          try {
+            const currentUrl = new URL(tab.url);
+            const targetUrl = new URL(expectedUrl);
+            if (currentUrl.searchParams.get("sellerBridgeRun") === targetUrl.searchParams.get("sellerBridgeRun")) {
+              cleanup();
+              resolve();
+              return;
+            }
+          } catch (_) {}
+        }
         cleanup();
         resolve();
       }
     };
     chrome.tabs.onUpdated.addListener(listener);
-    timeout = setTimeout(() => {
+    timeout = setTimeout(async () => {
       cleanup();
+      // Before rejecting on timeout, check if document is actually ready
+      try {
+        const [res] = await chrome.scripting.executeScript({
+          target: {tabId},
+          func: () => document.readyState,
+        });
+        if (res && (res.result === "complete" || res.result === "interactive")) {
+          resolve();
+          return;
+        }
+      } catch (_) {}
       reject(new Error("Seller Central page did not finish loading"));
     }, timeoutMs);
-    chrome.tabs.get(tabId).then((tab) => {
-      if (tab.status === "complete") {
-        cleanup();
-        resolve();
-      }
-    }).catch(() => {});
+
+    // Only fallback check after at least 1800ms to allow navigation to start
+    setTimeout(() => {
+      chrome.tabs.get(tabId).then((tab) => {
+        if (tab.status === "complete" && (!expectedUrl || String(tab.url || "").includes("sellerBridgeRun"))) {
+          cleanup();
+          resolve();
+        }
+      }).catch(() => {});
+    }, 1800);
   });
 }
 
@@ -80,7 +122,7 @@ async function runJob(job) {
   const navigationUrl = new URL(job.url);
   navigationUrl.searchParams.set("sellerBridgeRun", job.id);
   const tabId = await getTab(navigationUrl.toString());
-  await waitForTab(tabId);
+  await waitForTab(tabId, navigationUrl.toString());
   await chrome.scripting.executeScript({
     target: {tabId, allFrames: true},
     func: (value) => { globalThis.__sellerCentralBridgeJob = value; },
@@ -94,22 +136,24 @@ async function runJob(job) {
   if (!results.length) {
     throw new Error("Seller Central updater returned no result");
   }
-  const successes = results.filter((result) => result.status === "SUCCESS");
-  if (successes.length > 1) {
-    throw new Error("Multiple Seller Central frames reported a successful update");
-  }
-  if (successes.length === 1) return successes[0];
-  return results.find((result) => String(result.error_msg || "").includes("identifier=present"))
-    || results[0];
+  const meaningfulResults = results.filter((r) => r && r.status !== "SKIPPED_FRAME");
+  const candidates = meaningfulResults.length > 0 ? meaningfulResults : results;
+  const successes = candidates.filter((result) => result.status === "SUCCESS");
+  if (successes.length >= 1) return successes[0];
+  return candidates[0];
 }
+
+let lastCompletedJobId = null;
 
 async function handleNativeMessage(message) {
   if (!message || message.type !== "job" || processing) return;
   const job = message.job;
+  if (!job || !job.id || job.id === lastCompletedJobId) return;
   processing = true;
   let result;
   try {
     result = await runJob(job);
+    lastCompletedJobId = job.id;
   } catch (error) {
     result = {
       status: "FAILED",
@@ -134,11 +178,13 @@ function connectNative() {
     port.onDisconnect.addListener(() => {
       const error = chrome.runtime.lastError?.message || "Native helper disconnected";
       if (nativePort === port) nativePort = null;
+      processing = false;
       chrome.storage.local.set({nativeBridgeStatus: "offline", nativeBridgeError: error});
       reconnectTimer = setTimeout(connectNative, 3000);
     });
   } catch (error) {
     nativePort = null;
+    processing = false;
     chrome.storage.local.set({
       nativeBridgeStatus: "offline",
       nativeBridgeError: String(error && error.message ? error.message : error),
@@ -154,6 +200,28 @@ try {
 chrome.alarms.onAlarm.addListener(() => connectNative());
 chrome.runtime.onStartup.addListener(() => connectNative());
 chrome.runtime.onInstalled.addListener(() => connectNative());
+
+// Block and immediately close any Seller University / course / help tabs
+try {
+  const isBlockedUrl = (u) => {
+    const s = String(u || "").toLowerCase();
+    return s.includes("sellercentral.amazon.com/learn") || s.includes("/learn/") ||
+           s.includes("university") || s.includes("/gp/help/") || s.includes("/help/customer");
+  };
+  chrome.tabs.onCreated.addListener((tab) => {
+    const url = tab?.pendingUrl || tab?.url || "";
+    if (isBlockedUrl(url)) {
+      try { chrome.tabs.remove(tab.id); } catch (_) {}
+    }
+  });
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    const url = changeInfo.url || tab?.url || "";
+    if (isBlockedUrl(url)) {
+      try { chrome.tabs.remove(tabId); } catch (_) {}
+    }
+  });
+} catch (_) {}
+
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.type === "SELLER_BRIDGE_WAKE") connectNative();
   if (message?.type === "GET_NATIVE_STATUS") {

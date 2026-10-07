@@ -27,29 +27,38 @@ DEFAULT_COL_POSITIONS: Dict[str, int] = {
     "base_roi": 21,         # Col U
     "temp_qty": 24,         # Col X
     "temp_price": 25,       # Col Y
+    "tier_shipping": 27,    # Col AA
+    "tier_weight": 28,      # Col AB
+    "tier_revenue": 29,     # Col AC
+    "tier_dis_price": 30,   # Col AD
+    "tier_cost": 31,        # Col AE
+    "tier_total_cost": 32,  # Col AF
     "profit": 32,           # Col AF
     "margin": 33,           # Col AG
-    "roi": 34,              # Col AH
-    "tier1_desc": 35,       # Col AI
-    "tier1_qty": 36,        # Col AJ
-    "tier1_price": 37,      # Col AK
-    "tier1_roi": 38,        # Col AL
-    "tier2_desc": 39,       # Col AM
-    "tier2_qty": 40,        # Col AN
-    "tier2_price": 41,      # Col AO
-    "tier2_roi": 42,        # Col AP
-    "tier3_desc": 43,       # Col AQ
-    "tier3_qty": 44,        # Col AR
-    "tier3_price": 45,      # Col AS
-    "tier3_roi": 46,        # Col AT
-    "tier4_desc": 47,       # Col AU
-    "tier4_qty": 48,        # Col AV
-    "tier4_price": 49,      # Col AW
-    "tier4_roi": 50,        # Col AX
-    "tier5_desc": 51,       # Col AY
-    "tier5_qty": 52,        # Col AZ
-    "tier5_price": 53,      # Col BA
-    "tier5_roi": 54,        # Col BB
+    "tier_profit": 33,      # Col AG
+    "tier_pct_off": 34,     # Col AH (%age OFF)
+    "roi": 35,              # Col AI (Tier ROI)
+    "tier_roi": 35,         # Col AI (Tier ROI)
+    "tier1_desc": 35,       # Col AI / AJ
+    "tier1_qty": 36,        # Col AJ / AK
+    "tier1_price": 37,      # Col AK / AL
+    "tier1_roi": 38,        # Col AL / AM
+    "tier2_desc": 39,       # Col AM / AN
+    "tier2_qty": 40,        # Col AN / AO
+    "tier2_price": 41,      # Col AO / AP
+    "tier2_roi": 42,        # Col AP / AQ
+    "tier3_desc": 43,       # Col AQ / AR
+    "tier3_qty": 44,        # Col AR / AS
+    "tier3_price": 45,      # Col AS / AT
+    "tier3_roi": 46,        # Col AT / AU
+    "tier4_desc": 47,       # Col AU / AV
+    "tier4_qty": 48,        # Col AV / AW
+    "tier4_price": 49,      # Col AW / AX
+    "tier4_roi": 50,        # Col AX / AY
+    "tier5_desc": 51,       # Col AY / AZ
+    "tier5_qty": 52,        # Col AZ / BA
+    "tier5_price": 53,      # Col BA / BB
+    "tier5_roi": 54,        # Col BB / BC
     "bot_run_date": 55,     # Col BC
     "bot_run_time": 56,     # Col BD
     "decision_reason": 57,  # Col BE
@@ -170,8 +179,8 @@ def normalize_field_name(name: str) -> str:
 
 
 def get_col_idx(canonical_name: str) -> int:
-    """Returns 1-based column index for the canonical field name."""
-    return ACTIVE_COL_POSITIONS.get(canonical_name, DEFAULT_COL_POSITIONS.get(canonical_name, 1))
+    """Returns 1-based column index for the canonical field name, or 0 if unmapped."""
+    return ACTIVE_COL_POSITIONS.get(canonical_name, DEFAULT_COL_POSITIONS.get(canonical_name, 0))
 
 
 def get_col_letter(canonical_name: str) -> str:
@@ -370,10 +379,12 @@ def load_column_mappings_from_headers(headers: List[str]) -> Dict[str, int]:
       Phase 1 (before QTY/Disc): Base metrics (Price, Cost, Shipping, Landed Cost, Profit, Base ROI)
       Phase 2 (from QTY/Disc onward): Discount Tiers (QTY, Dis Unit Price, Shipping, LB, Total Price, Tier Cost, Tier Total Cost, Tier Profit, %age OFF, Tier ROI)
     """
-    global MAPPED_COLUMNS_INFO, DIRECT_COLUMN_FORMULAS, FORMULA_COLUMNS
+    global MAPPED_COLUMNS_INFO, DIRECT_COLUMN_FORMULAS, FORMULA_COLUMNS, ACTIVE_COL_POSITIONS
     if not headers or not isinstance(headers, list):
         return dict(ACTIVE_COL_POSITIONS)
 
+    # Clear previous sheet's column positions so different accounts/sheets never bleed into each other
+    ACTIVE_COL_POSITIONS.clear()
     MAPPED_COLUMNS_INFO.clear()
     in_discount_tier_zone = False
 
@@ -428,7 +439,28 @@ def load_column_mappings_from_headers(headers: List[str]) -> Dict[str, int]:
                 ACTIVE_COL_POSITIONS["bsr"] = col_idx
         else:
             # Quantity Discount Tier Section
-            if cleaned_str in ("disc", "discount"):
+            tier_match = re.search(r'tier\s*([1-5])\s*(desc|description|qty|quantity|price|roi)', header_str.lower())
+            if tier_match:
+                tier_num = tier_match.group(1)
+                field_type = tier_match.group(2)
+                if "desc" in field_type:
+                    role = f"tier{tier_num}_desc"
+                elif "qty" in field_type:
+                    role = f"tier{tier_num}_qty"
+                elif "price" in field_type:
+                    role = f"tier{tier_num}_price"
+                elif "roi" in field_type:
+                    role = f"tier{tier_num}_roi"
+                ACTIVE_COL_POSITIONS[role] = col_idx
+            elif cleaned_str in ("botrundate", "rundate", "lastrundate", "date"):
+                ACTIVE_COL_POSITIONS["bot_run_date"] = col_idx
+            elif cleaned_str in ("botruntime", "runtime", "lastruntime", "time"):
+                ACTIVE_COL_POSITIONS["bot_run_time"] = col_idx
+            elif cleaned_str in ("decisionreason", "decisionstatus", "pricingdecision", "reason"):
+                ACTIVE_COL_POSITIONS["decision_reason"] = col_idx
+            elif cleaned_str in ("updatedresult", "updateresult", "result", "status", "updatestatus"):
+                ACTIVE_COL_POSITIONS["updated_result"] = col_idx
+            elif cleaned_str in ("disc", "discount"):
                 ACTIVE_COL_POSITIONS["disc"] = col_idx
             elif cleaned_str in ("qty", "quantity", "tempqty"):
                 ACTIVE_COL_POSITIONS["temp_qty"] = col_idx
@@ -440,7 +472,7 @@ def load_column_mappings_from_headers(headers: List[str]) -> Dict[str, int]:
                 ACTIVE_COL_POSITIONS["tier_weight"] = col_idx
             elif cleaned_str in ("totalprice", "tierrevenue"):
                 ACTIVE_COL_POSITIONS["tier_revenue"] = col_idx
-            elif cleaned_str in ("disprice", "discountprice"):
+            elif cleaned_str in ("disprice", "discountprice", "tierdisprice"):
                 ACTIVE_COL_POSITIONS["tier_dis_price"] = col_idx
             elif cleaned_str in ("cost", "tiercost", "discost"):
                 ACTIVE_COL_POSITIONS["tier_cost"] = col_idx
@@ -448,10 +480,11 @@ def load_column_mappings_from_headers(headers: List[str]) -> Dict[str, int]:
                 ACTIVE_COL_POSITIONS["tier_total_cost"] = col_idx
             elif cleaned_str in ("profit", "tierprofit"):
                 ACTIVE_COL_POSITIONS["tier_profit"] = col_idx
-            elif cleaned_str in ("ageoff", "percentoff", "percentageoff", "pctoff"):
+            elif cleaned_str in ("ageoff", "percentoff", "percentageoff", "pctoff", "off"):
                 ACTIVE_COL_POSITIONS["tier_pct_off"] = col_idx
-            elif cleaned_str in ("roi", "roi%", "tierroi"):
+            elif cleaned_str in ("roi", "roi%", "tierroi", "calculatedroi"):
                 ACTIVE_COL_POSITIONS["roi"] = col_idx
+                ACTIVE_COL_POSITIONS["tier_roi"] = col_idx
 
         # Track metadata for this header column
         col_letter = index_to_col_letter(col_idx)
@@ -574,7 +607,7 @@ def output_data_to_row_updates(output_data: Dict[str, Any]) -> List[Any]:
                     update_status = str(output_data.get("update_status", "")).strip().upper()
                     row_values[offset] = (
                         "Updated"
-                        if update_status in {"SUCCESS", "QUEUED_FLAT_FILE"}
+                        if update_status in {"SUCCESS", "QUEUED_FLAT_FILE", "UPDATED"}
                         else "Not Updated"
                     )
             else:

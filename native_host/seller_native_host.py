@@ -66,7 +66,7 @@ def read_message():
     return value if isinstance(value, dict) else None
 
 
-def receive_results(result_path: Path):
+def receive_results(result_path: Path, job_path: Path):
     while not STOP.is_set():
         try:
             message = read_message()
@@ -82,6 +82,12 @@ def receive_results(result_path: Path):
                 "received_at": time.time(),
             }
             atomic_json(result_path, envelope)
+            try:
+                current_job = read_json(job_path)
+                if current_job and current_job.get("id") == message.get("id"):
+                    job_path.unlink()
+            except OSError:
+                pass
 
 
 def main():
@@ -93,22 +99,18 @@ def main():
     heartbeat_path = state_dir / "heartbeat.json"
 
     receiver = threading.Thread(
-        target=receive_results, args=(result_path,), daemon=True
+        target=receive_results, args=(result_path, job_path), daemon=True
     )
     receiver.start()
 
     last_job_id = None
-    last_sent = 0.0
     while not STOP.is_set():
         try:
             atomic_json(heartbeat_path, {"pid": os.getpid(), "at": time.time()})
             job = read_json(job_path)
-            if job and (
-                job.get("id") != last_job_id or time.monotonic() - last_sent >= 20.0
-            ):
+            if job and job.get("id") != last_job_id:
                 send_message({"type": "job", "job": job})
                 last_job_id = job.get("id")
-                last_sent = time.monotonic()
             elif not job:
                 last_job_id = None
             time.sleep(0.5)

@@ -84,12 +84,20 @@ class SellerCentralExtensionUpdater:
                 and tier_price > 0
                 and tier_price < price
             )
+            raw_roi = tier.get("roi_pct") if tier.get("roi_pct") is not None else tier.get("roi")
+            effective_target_roi = float(target_roi) if target_roi is not None else getattr(settings, "TARGET_ROI", 2.0)
+            try:
+                roi_val = float(raw_roi) if raw_roi is not None else effective_target_roi
+            except (TypeError, ValueError):
+                roi_val = effective_target_roi
+
+            tier_is_profitable = roi_val >= effective_target_roi
             if (
                 tier_qty <= previous_tier_qty
                 or tier_price >= previous_tier_price
                 or (
                     not exact_is_valid
-                    and not SellerCentralUpdater._tier_is_eligible(tier)
+                    and not tier_is_profitable
                 )
             ):
                 if (
@@ -103,12 +111,10 @@ class SellerCentralExtensionUpdater:
                         tier_qty, tier_price, previous_tier_qty, previous_tier_price,
                     )
                 continue
-            roi = tier.get("roi_pct")
-            roi = float(roi) if isinstance(roi, (int, float)) else settings.TARGET_ROI
             eligible_tiers.append({
                 "qty": tier_qty,
                 "price": round(tier_price, 2),
-                "roi_pct": roi,
+                "roi_pct": round(roi_val, 2),
             })
             previous_tier_qty = tier_qty
             previous_tier_price = tier_price

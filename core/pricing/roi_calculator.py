@@ -383,18 +383,25 @@ def calculate_shipping_cost(weight_lbs: float, unit_cost: float) -> float:
         or formulas.get("shipping", "")
     )
     if shipping_formula:
-        ctx = {"weight": weight, "cost": cost, "lb": weight, "lbs": weight}
-        return evaluate_sheet_formula(shipping_formula, ctx, default_val=10.50)
+        ctx = {
+            "weight": weight, "cost": cost, "lb": weight, "lbs": weight,
+            "N": weight, "M": weight, "AB": weight,
+            "S": cost, "R": cost, "AE": cost,
+        }
+        val = evaluate_sheet_formula(shipping_formula, ctx, default_val=0.0)
+        if val > 0:
+            return val
 
-    # Standard shipping calculation when no custom shipping formula string is specified
+    # Standard shipping calculation matching Google Sheet when no custom shipping formula string is specified
+    # Google Sheet formula: IF(AND(weight>0, weight<=20), 10.99, IF(AND(weight>20, weight<=50), weight*0.55, weight*0.6)) + IF(AND(cost>0, cost<=20), 1.5, 0)
     if weight <= 20.0:
-        base = 10.50
+        base = 10.99
     elif weight <= 50.0:
         base = weight * 0.55
     else:
         base = weight * 0.60
 
-    surcharge = 1.50 if cost <= 25.0 else 0.0
+    surcharge = 1.50 if cost <= 20.0 else 0.0
     return base + surcharge
 
 def calculate_pricing_metrics(prime_cost: float, current_sc_price: float, weight_lbs: float = 0.0) -> Dict[str, Any]:
@@ -557,6 +564,9 @@ def calculate_quantity_tier_roi(
     total_revenue = qty * unit_price
     tier_shipping = calculate_shipping_cost(total_weight, total_buy_cost)
     tier_total_landed_cost = tier_shipping + total_buy_cost
+    tier_profit = (total_revenue * (1.0 - fee_pct)) - tier_total_landed_cost
+    baseline_roi_pct = (tier_profit / tier_total_landed_cost * 100.0) if tier_total_landed_cost > 0 else 0.0
+    baseline_margin_pct = (tier_profit / total_revenue * 100.0) if total_revenue > 0 else 0.0
 
     formulas = _CACHED_SHEET_FORMULAS
 
@@ -571,7 +581,7 @@ def calculate_quantity_tier_roi(
     tier_tc_col = get_col_letter("tier_total_cost")
     tier_prof_col = get_col_letter("tier_profit")
     tier_off_col = get_col_letter("tier_pct_off")
-    tier_roi_col = get_col_letter("roi")
+    tier_roi_col = get_col_letter("tier_roi") or get_col_letter("roi")
     profit_col = get_col_letter("profit") or tier_prof_col
     margin_col = get_col_letter("margin")
 
@@ -595,6 +605,8 @@ def calculate_quantity_tier_roi(
         "total_cost": tier_total_landed_cost,
         "total_landed_cost": tier_total_landed_cost,
         "tier_total_cost": tier_total_landed_cost,
+        "tier_profit": tier_profit,
+        "profit": tier_profit,
         "fee_pct": fee_pct,
         "target_roi_frac": getattr(settings, "TARGET_ROI", 2.0) / 100.0,
         "roi": getattr(settings, "TARGET_ROI", 2.0) / 100.0,
@@ -609,7 +621,7 @@ def calculate_quantity_tier_roi(
             continue
         if role in ("temp_qty", "qty"):
             eval_ctx.setdefault(col_let, qty)
-        elif role in ("temp_price", "dis_unit_price"):
+        elif role in ("temp_price", "dis_unit_price", "candidate_price"):
             eval_ctx.setdefault(col_let, unit_price)
         elif role == "price":
             eval_ctx.setdefault(col_let, unit_price)
@@ -633,6 +645,8 @@ def calculate_quantity_tier_roi(
             eval_ctx.setdefault(col_let, unit_cost + calculate_shipping_cost(weight, unit_cost))
         elif role == "tier_total_cost":
             eval_ctx.setdefault(col_let, tier_total_landed_cost)
+        elif role in ("tier_profit", "profit"):
+            eval_ctx.setdefault(col_let, tier_profit)
         elif role in ("net_revenue", "payout", "net_payout"):
             eval_ctx.setdefault(col_let, total_revenue * (1.0 - fee_pct))
         elif role in ("amazon_fee", "fee"):
@@ -642,18 +656,30 @@ def calculate_quantity_tier_roi(
 
     # Standard fallback letter aliases so NO formula fails with NameError
     eval_ctx.setdefault("P", fee_pct)
-    eval_ctx.setdefault("Q", unit_price * (1.0 - fee_pct))
+    eval_ctx.setdefault("Q", total_revenue * (1.0 - fee_pct))
     eval_ctx.setdefault("X", qty)
-    eval_ctx.setdefault("Y", unit_price)
-    eval_ctx.setdefault("Z", tier_shipping)
+
+    # In modern Google Sheets: Y is quantity (Col Y), Z is candidate discount price (Col Z)
+    # Check if formulas reference Y*N or Y*S or Z*Y or if temp_qty is mapped to Y
+    if qty_col == "Y" or any("Y" in str(f) and ("N" in str(f) or "S" in str(f) or "Z" in str(f)) for f in formulas.values()):
+        eval_ctx["Y"] = qty
+        eval_ctx["Z"] = unit_price
+    else:
+        eval_ctx.setdefault("Y", qty)
+        eval_ctx.setdefault("Z", unit_price)
+
     eval_ctx.setdefault("AA", tier_shipping)
     eval_ctx.setdefault("AB", total_weight)
     eval_ctx.setdefault("AC", total_revenue)
     eval_ctx.setdefault("AD", total_revenue)
     eval_ctx.setdefault("AE", total_buy_cost)
     eval_ctx.setdefault("AF", tier_total_landed_cost)
+    eval_ctx.setdefault("AG", tier_profit)
+    eval_ctx.setdefault("AH", 0.0)
+    eval_ctx.setdefault("AI", baseline_roi_pct / 100.0)
+    eval_ctx.setdefault("BC", baseline_roi_pct / 100.0)
 
-    # Base Qty 1 columns available to tiered formulas (e.g. AD = X * R, AA = X * M, AG = (N - Y) / N)
+    # Base Qty 1 columns available to tiered formulas (e.g. AB = Y * N, AE = Y * S, AC = Y * O)
     base_price_col = get_col_letter("price")
     base_cost_col = get_col_letter("cost")
     base_weight_col = get_col_letter("weight")
@@ -671,25 +697,32 @@ def calculate_quantity_tier_roi(
     if base_landed_col and base_landed_col not in eval_ctx:
         eval_ctx[base_landed_col] = unit_cost + calculate_shipping_cost(weight, unit_cost)
 
+    eval_ctx.setdefault("N", weight)
+    eval_ctx.setdefault("S", unit_cost)
+    eval_ctx.setdefault("O", unit_price)
+
     # Multi-pass universal evaluation across all columns
     evaluated_row = evaluate_universal_sheet_row(formulas, eval_ctx)
 
-    # Resolve revenue and total cost from evaluated row
-    if tier_rev_col in evaluated_row:
-        total_revenue = evaluated_row[tier_rev_col]
-    if tier_dis_col in evaluated_row:
+    # Resolve revenue and total cost from evaluated row safely
+    if tier_dis_col and tier_dis_col in evaluated_row and tier_dis_col != "A":
         total_revenue = evaluated_row[tier_dis_col]
-    if tier_tc_col in evaluated_row:
-        tier_total_landed_cost = evaluated_row[tier_tc_col]
+    elif tier_rev_col and tier_rev_col in evaluated_row and tier_rev_col != "A":
+        total_revenue = evaluated_row[tier_rev_col]
+
+    if tier_tc_col and tier_tc_col in evaluated_row and tier_tc_col != "A":
+        eval_tc = evaluated_row[tier_tc_col]
+        if eval_tc > 0:
+            tier_total_landed_cost = eval_tc
 
     tier_roi_formula = formulas.get(f"{tier_roi_col}_tier_roi") or formulas.get("tier_roi_formula") or formulas.get(tier_roi_col, "")
     profit_formula = formulas.get(f"{tier_prof_col}_profit") or formulas.get("profit_formula") or formulas.get(tier_prof_col, "")
     margin_formula = formulas.get(f"{margin_col}_margin") or formulas.get("margin_formula") or formulas.get(margin_col, "")
 
     # Profit
-    if tier_prof_col in evaluated_row:
+    if tier_prof_col and tier_prof_col in evaluated_row and tier_prof_col != "A":
         tier_profit = evaluated_row[tier_prof_col]
-    elif profit_formula:
+    elif profit_formula and "ac" not in profit_formula.lower():
         tier_profit = evaluate_sheet_formula(profit_formula, eval_ctx, default_val=(total_revenue * (1.0 - fee_pct)) - tier_total_landed_cost)
     else:
         tier_profit = (total_revenue * (1.0 - fee_pct)) - tier_total_landed_cost
@@ -702,26 +735,47 @@ def calculate_quantity_tier_roi(
     else:
         tier_margin_pct = (tier_profit / total_revenue * 100.0) if total_revenue > 0 else 0.0
 
-    # ROI %
-    if tier_roi_col in evaluated_row:
+    # True ROI % calculated directly from profit and landed cost
+    calc_roi_pct = (tier_profit / tier_total_landed_cost * 100.0) if tier_total_landed_cost > 0 else 0.0
+
+    # Guard against tier_roi_col accidentally pointing to %age OFF (Col AH)
+    if tier_roi_col == tier_off_col or tier_roi_col == "AH":
+        tier_roi_col = "AI" if "AI" in evaluated_row else ("BC" if "BC" in evaluated_row else "")
+
+    raw_tier_roi = None
+    if tier_roi_col and tier_roi_col in evaluated_row and tier_roi_col != "A":
         raw_tier_roi = evaluated_row[tier_roi_col]
-    elif "roi" in evaluated_row:
-        raw_tier_roi = evaluated_row["roi"]
-    elif "tier_roi" in evaluated_row:
-        raw_tier_roi = evaluated_row["tier_roi"]
-    elif tier_roi_formula:
-        raw_tier_roi = evaluate_sheet_formula(tier_roi_formula, eval_ctx, default_val=(tier_profit / tier_total_landed_cost * 100.0) if tier_total_landed_cost > 0 else 0.0)
+    elif "AI" in evaluated_row:
+        raw_tier_roi = evaluated_row["AI"]
+    elif "BC" in evaluated_row:
+        raw_tier_roi = evaluated_row["BC"]
+    elif tier_roi_formula and "ac" not in tier_roi_formula.lower() and "-" not in tier_roi_formula:
+        raw_tier_roi = evaluate_sheet_formula(tier_roi_formula, eval_ctx, default_val=calc_roi_pct / 100.0)
+
+    if raw_tier_roi is not None:
+        if abs(raw_tier_roi) < 1.0 and raw_tier_roi != 0.0:
+            raw_tier_roi *= 100.0
+        tier_roi_pct = raw_tier_roi
     else:
-        raw_tier_roi = (tier_profit / tier_total_landed_cost * 100.0) if tier_total_landed_cost > 0 else 0.0
+        tier_roi_pct = calc_roi_pct
 
-    if abs(raw_tier_roi) < 1.0 and raw_tier_roi != 0.0:
-        raw_tier_roi *= 100.0
+    # Critical guard: Tier ROI should always represent profit / landed cost.
+    # If the sheet cell evaluated to %age OFF or an unrelated formula deviating > 20% from profit/cost baseline,
+    # use the exact profit/cost baseline.
+    if abs(tier_roi_pct - calc_roi_pct) > 20.0:
+        logger.warning(
+            "Calculated Tier ROI %.2f%% deviated from profit/cost baseline %.2f%% (profit=%.2f, cost=%.2f); using baseline.",
+            tier_roi_pct, calc_roi_pct, tier_profit, tier_total_landed_cost,
+        )
+        tier_roi_pct = calc_roi_pct
 
-    tier_roi_pct = raw_tier_roi
-
+    # %age OFF
     tier_pct_off = 0.0
-    if tier_off_col in evaluated_row:
+    if tier_off_col and tier_off_col in evaluated_row and tier_off_col != "A":
         raw_off = evaluated_row[tier_off_col]
+        tier_pct_off = raw_off * 100.0 if abs(raw_off) < 1.0 and raw_off != 0.0 else raw_off
+    elif "AH" in evaluated_row:
+        raw_off = evaluated_row["AH"]
         tier_pct_off = raw_off * 100.0 if abs(raw_off) < 1.0 and raw_off != 0.0 else raw_off
 
     return {
