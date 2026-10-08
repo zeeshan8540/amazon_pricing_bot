@@ -127,8 +127,17 @@ async function runSellerInventoryJob(job) {
 
   const save = actionByText(["save all", "save changes", "save"]);
   if (save) {
-    save.scrollIntoView({block: "center", inline: "center"});
-    save.click();
+    const inner = save.shadowRoot?.querySelector("button, input[type='button'], input[type='submit']") || save.querySelector?.("button") || save;
+    inner.scrollIntoView?.({block: "center", inline: "center"});
+    inner.focus?.();
+    const evtOpts = {bubbles: true, composed: true};
+    try { inner.dispatchEvent(new MouseEvent("mousedown", evtOpts)); } catch (_) {}
+    try { inner.dispatchEvent(new MouseEvent("mouseup", evtOpts)); } catch (_) {}
+    inner.click();
+    if (inner !== save) {
+      try { save.click(); } catch (_) {}
+    }
+    inner.dispatchEvent(new MouseEvent("click", evtOpts));
     await sleep(1500);
   }
 

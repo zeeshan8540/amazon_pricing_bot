@@ -185,14 +185,16 @@ async function runSellerCentralBridgeJob(job) {
     const target = innerButton(control) || control;
     target.scrollIntoView?.({block: "center", inline: "center"});
     target.focus?.();
+    const evtOpts = {bubbles: true, composed: true};
+    try { target.dispatchEvent(new MouseEvent("mousedown", evtOpts)); } catch (_) {}
+    try { target.dispatchEvent(new MouseEvent("mouseup", evtOpts)); } catch (_) {}
     target.click();
     if (target !== control) {
       try { control.click(); } catch (_) {}
     }
-    const evtOpts = {bubbles: true, composed: true};
-    target.dispatchEvent(new Event("click", evtOpts));
+    target.dispatchEvent(new MouseEvent("click", evtOpts));
     if (target !== control) {
-      try { control.dispatchEvent(new Event("click", evtOpts)); } catch (_) {}
+      try { control.dispatchEvent(new MouseEvent("click", evtOpts)); } catch (_) {}
     }
     return true;
   }
@@ -800,6 +802,159 @@ async function runSellerCentralBridgeJob(job) {
     return true; // If timeout reached without error banner, assume committed
   }
 
+  function findQuantityInput(row) {
+    const scope = row || document;
+    // 1. Inputs inside container that are numbers/integers (excluding price decimals)
+    const candidates = deepQueryAll(
+      scope,
+      "input[id*='quantity' i], input[id*='fbm' i], input[id*='avail' i], input[type='number'], input[type='text'], input:not([type])"
+    ).filter((input) => {
+      if (!visible(input) || input.disabled || input.readOnly || isSearchInput(input)) return false;
+      const raw = compact(input.value).replaceAll(",", "");
+      // Exclude decimal prices like 29.22
+      if (/^\$?\s*\d+[.,]\d{2}$/.test(compact(input.value))) return false;
+      return /^\d+$/.test(raw);
+    });
+
+    if (candidates.length === 0) return null;
+
+    // Check if attributes or ancestor text mention 'available', 'fbm', or 'quantity'
+    for (const input of candidates) {
+      const attr = `${input.id || ""} ${input.name || ""} ${input.getAttribute?.("aria-label") || ""} ${elemClass(input)}`.toLowerCase();
+      if (attr.includes("avail") || attr.includes("fbm") || attr.includes("quantity")) return input;
+      let curr = input;
+      for (let depth = 0; curr && depth < 6; depth++) {
+        const txt = compact(curr.textContent).toLowerCase();
+        if (txt.includes("available") || txt.includes("fbm") || txt.includes("inventory")) {
+          return input;
+        }
+        curr = composedParent(curr);
+      }
+    }
+
+    return candidates[0] || null;
+  }
+
+  function findSaveAllBannerButton() {
+    // 1. Prioritize buttons with exact text/label "Save all"
+    const allButtons = deepQueryAll(
+      document,
+      "kat-button, button, input[type='button'], input[type='submit'], [role='button'], a"
+    );
+
+    for (const ctrl of allButtons) {
+      if (!visible(ctrl) && !visible(innerButton(ctrl))) continue;
+      if (controlDisabled(ctrl)) continue;
+      if (isCloseOrCross(ctrl) || isSellerUniversityOrHelp(ctrl)) continue;
+
+      const label = compact(
+        ctrl.getAttribute?.("label") ||
+        ctrl.getAttribute?.("aria-label") ||
+        ctrl.value ||
+        ctrl.textContent ||
+        ""
+      ).toLowerCase();
+
+      // Explicit "Save all" or "Save all changes"
+      if (label === "save all" || label.startsWith("save all") || label === "save all changes") {
+        return ctrl;
+      }
+    }
+
+    // 2. Search inside any container or floating bar mentioning "sku edited" or "skus edited"
+    const bannerContainers = deepQueryAll(
+      document,
+      "div, span, p, kat-box, section, footer, [class*='banner' i], [class*='bar' i], [class*='footer' i]"
+    ).filter((el) => {
+      if (!visible(el)) return false;
+      const txt = compact(el.textContent).toLowerCase();
+      return /\d+\s*sku(s)?\s*edited/.test(txt) || txt.includes("sku edited") || txt.includes("skus edited");
+    });
+
+    for (const bContainer of bannerContainers) {
+      let curr = bContainer;
+      for (let depth = 0; curr && depth < 6; depth++) {
+        const btns = deepQueryAll(
+          curr,
+          "kat-button, button, input[type='button'], input[type='submit'], [role='button']"
+        ).filter((ctrl) => {
+          if (!visible(ctrl) && !visible(innerButton(ctrl))) return false;
+          if (controlDisabled(ctrl)) return false;
+          if (isCloseOrCross(ctrl)) return false;
+          const lbl = compact(
+            ctrl.getAttribute?.("label") ||
+            ctrl.getAttribute?.("aria-label") ||
+            ctrl.value ||
+            ctrl.textContent ||
+            ""
+          ).toLowerCase();
+          return lbl.includes("save") && !lbl.includes("cancel");
+        });
+        if (btns.length > 0) {
+          return btns[btns.length - 1]; // "Save all" is the primary action in the banner
+        }
+        curr = composedParent(curr);
+      }
+    }
+
+    // 3. Fallback: Any visible "Save changes" button outside the side panel
+    const fallback = deepQueryAll(
+      document,
+      "kat-button[label*='Save' i], button[id*='save' i], button[class*='save' i], [role='button']"
+    ).filter((ctrl) => {
+      if (!visible(ctrl) && !visible(innerButton(ctrl))) return false;
+      if (controlDisabled(ctrl)) return false;
+      if (isCloseOrCross(ctrl) || isSellerUniversityOrHelp(ctrl)) return false;
+      const lbl = compact(
+        ctrl.getAttribute?.("label") ||
+        ctrl.getAttribute?.("aria-label") ||
+        ctrl.value ||
+        ctrl.textContent ||
+        ""
+      ).toLowerCase();
+      return lbl === "save all" || lbl === "save changes";
+    });
+
+    return fallback[0] || null;
+  }
+
+  async function waitForAndClickSaveAllBanner(timeoutMs = 4000) {
+    const deadline = Date.now() + timeoutMs;
+    let saveBtn = null;
+
+    // Give the page up to timeoutMs for the banner to mount after keypress
+    while (Date.now() < deadline) {
+      saveBtn = findSaveAllBannerButton();
+      if (saveBtn) break;
+      await sleep(200);
+    }
+
+    if (!saveBtn) {
+      logLive("SAVE_ALL_SKIPPED", "No 'Save all' banner detected.");
+      return false;
+    }
+
+    const btnText = compact(saveBtn.getAttribute?.("label") || saveBtn.textContent || "Save all");
+    logLive("CLICK_SAVE_ALL", "Clicking '" + btnText + "' banner to save base price/quantity...");
+    clickControl(saveBtn);
+
+    // Wait for the banner to be dismissed or button to disable
+    const confirmDeadline = Date.now() + 6000;
+    while (Date.now() < confirmDeadline) {
+      await sleep(350);
+      const remainingBtn = findSaveAllBannerButton();
+      // If the Save all button is no longer present or is disabled, Amazon registered the click!
+      if (!remainingBtn || controlDisabled(remainingBtn)) {
+        logLive("SAVE_ALL_CONFIRMED", "Base price/quantity saved successfully!");
+        await sleep(600);
+        return true;
+      }
+    }
+
+    await sleep(500);
+    return true;
+  }
+
   // ==========================================================================
   // MAIN WORKFLOW EXECUTION
   // ==========================================================================
@@ -809,10 +964,11 @@ async function runSellerCentralBridgeJob(job) {
 
     // 1. Locate Row
     logLive("FIND_ROW", "Locating row for: " + job.sku);
-    const row = await waitForListingRow(job.sku);
+    let row = await waitForListingRow(job.sku);
     logLive("ROW_FOUND", "Row found for " + job.sku);
 
-    // 2. Standard Price
+    // 2. Standard Price & Quantity (Inline Table Edits)
+    let rowEdited = false;
     const standardPriceInput = findStandardPriceInput(row);
     if (!standardPriceInput) {
       return failed("Standard Price input not found in the matched row");
@@ -823,6 +979,33 @@ async function runSellerCentralBridgeJob(job) {
     if (job.update_price !== false && (priceBefore < targetStandardPrice - 0.005 || Math.abs(priceBefore - targetStandardPrice) >= 0.01)) {
       logLive("SET_STANDARD_PRICE", "Updating Standard Price: $" + targetStandardPrice.toFixed(2));
       await commitValue(standardPriceInput, targetStandardPrice.toFixed(2));
+      rowEdited = true;
+    }
+
+    // 2b. Quantity (FBM Available)
+    const targetQty = job.qty != null ? Number(job.qty) : (job.quantity != null ? Number(job.quantity) : null);
+    if (Number.isInteger(targetQty) && targetQty >= 0) {
+      const qtyInput = findQuantityInput(row);
+      if (qtyInput) {
+        const currentQty = parseInt(compact(qtyInput.value).replaceAll(",", ""), 10);
+        if (isNaN(currentQty) || currentQty !== targetQty) {
+          logLive("SET_QUANTITY", "Updating Quantity: " + targetQty);
+          await commitValue(qtyInput, targetQty);
+          rowEdited = true;
+        }
+      }
+    }
+
+    // 2c. Save all banner: After changing base price or quantity, Amazon displays a bottom
+    // floating banner ("[ 1 SKU edited ] [ Cancel ] [ Save all ]"). Click "Save all"
+    // to persist base price/quantity changes BEFORE opening the side Business Price panel!
+    const bannerSaved = await waitForAndClickSaveAllBanner(rowEdited ? 4000 : 1500);
+    if (bannerSaved) {
+      // Re-verify that the row reference is still attached to the DOM after Amazon saves and updates the table
+      if (!row || !row.isConnected) {
+        logLive("REFRESH_ROW", "Re-locating row for " + job.sku + " after saving base changes...");
+        row = (await waitForListingRow(job.sku, 8000)) || document;
+      }
     }
 
     // 3. Open Business Price Side Panel (handles both "Set" and current price links like "$45.19")

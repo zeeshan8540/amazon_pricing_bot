@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Seller Central Local Bridge",
-  "version": "2.7.5",
+  "version": "2.7.6",
   "description": "Applies verified Seller Central pricing updates from the local repricer.",
   "permissions": ["alarms", "nativeMessaging", "scripting", "storage", "tabs"],
   "host_permissions": [
