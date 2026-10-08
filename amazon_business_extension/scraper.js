@@ -222,9 +222,26 @@
     }
   }
 
+  function findContinueShoppingButton() {
+    const candidates = document.querySelectorAll(
+      "button, a, input[type='submit'], input[type='button'], [role='button'], .a-button-text, .a-button-input, span.a-button-inner"
+    );
+    for (const el of candidates) {
+      if (!visible(el)) continue;
+      const txt = compact(el.textContent || el.value || el.getAttribute("aria-label") || "").toLowerCase();
+      if (txt.includes("continue shopping")) return el;
+    }
+    return null;
+  }
+
   try {
     if (!job || !job.asin) throw new Error("Missing bridge job");
     await sleep(1200);
+    const continueShoppingBtn = findContinueShoppingButton();
+    if (continueShoppingBtn) {
+      continueShoppingBtn.click();
+      await sleep(2000);
+    }
     if (!await ensureLocation(job.zip_code || "77713")) {
       return {status: "FAILED", error_msg: "Could not set Amazon delivery ZIP code"};
     }

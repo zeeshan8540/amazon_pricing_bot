@@ -546,7 +546,13 @@ class BusinessPrimeScraper:
                 text('#merchant-info') ||
                 text('[offer-display-feature-name="desktop-merchant-info"]') ||
                 text('#tabular-buybox');
-              const directSeller = text('#sellerProfileTriggerId');
+              const directSeller =
+                text('#sellerProfileTriggerId') ||
+                text('#merchant-info a[href*="seller"]') ||
+                text('#merchant-info a[href*="/sp?"]') ||
+                text('#merchant-info a') ||
+                text('[tabular-attribute-name="Sold by"] a') ||
+                text('[tabular-attribute-name="Sold by"] span');
               const quantityInput = document.querySelector('input.quantity-text-input-with-label, input[id*="quantityTextInput"], input[aria-label*="quantity" i]');
               const selectedQty = quantityInput ? quantityInput.value : (text('#quantity option:checked') || text('#quantity'));
               return {
@@ -570,7 +576,7 @@ class BusinessPrimeScraper:
         merchant = data.get("merchant") or ""
         if not seller and merchant:
             match = re.search(
-                r"Sold by\s+(.+?)\s+(?:and\s+)?(?:Fulfilled by|Ships from|$)",
+                r"(?:sold\s+by|ships\s+from\s+and\s+sold\s+by)\s*:?[\s-]*(.+?)(?:\s+(?:and\s+)?(?:fulfilled\s+by|ships\s+from|seller\s+credentials|business\s+hour|return\s+policy|\.|\$))",
                 merchant,
                 flags=re.I,
             )
@@ -689,6 +695,210 @@ class BusinessPrimeScraper:
             logger.warning("Direct offers-panel URL did not open the AOD panel: %s", error)
         return False
 
+    def find_continue_shopping_button(self):
+        """
+        Finds a 'Continue shopping' button on the page if an Amazon interstitial/captcha banner is present.
+        Returns the WebElement if found and displayed, or None.
+        """
+        try:
+            elements = self.driver.find_elements(
+                By.CSS_SELECTOR,
+                "button, a, input[type='submit'], input[type='button'], [role='button'], .a-button-text, .a-button-input, span.a-button-inner"
+            )
+            for el in elements:
+                try:
+                    if not el.is_displayed():
+                        continue
+                    txt = (el.text or el.get_attribute("textContent") or el.get_attribute("value") or "").strip().lower()
+                    if "continue shopping" in txt:
+                        return el
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+        try:
+            return self.driver.execute_script(
+                """
+                const xpath = "//*[contains(translate(text(), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'continue shopping')]";
+                const matching = document.evaluate(xpath, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+                for (let i = 0; i < matching.snapshotLength; i++) {
+                    const el = matching.snapshotItem(i);
+                    const btn = el.closest('button, a, input, [role="button"], .a-button') || el;
+                    if (btn && btn.offsetWidth > 0 && btn.offsetHeight > 0) {
+                        return btn;
+                    }
+                }
+                return null;
+                """
+            )
+        except Exception:
+            pass
+        return None
+
+    def _scrape_via_sbo_links(
+        self, asin: str, max_quantity: int = 30, continue_btn=None
+    ) -> Dict[str, Any]:
+        """
+        Alternative scrape flow used ONLY when Amazon Business presents a banner with 'Continue shopping'.
+        Clicks the 'Continue shopping' button, then queries prices across quantities directly using:
+        https://www.amazon.com/dp/{asin}?th=1&qty={qty}&sbo=RZvfv%2F%2FHxDF%2BO5021pAnSA%3D%3D
+        Price and seller are read directly from the main screen buybox without opening the side panel.
+        """
+        result = {
+            "asin": asin,
+            "status": "FAILED",
+            "price": 0.0,
+            "b2b_tiers": [],
+            "observations": [],
+            "scan_complete": False,
+            "screenshot_path": "",
+            "error_msg": ""
+        }
+
+        # 1. Click the 'Continue shopping' button
+        if continue_btn:
+            try:
+                self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", continue_btn)
+                time.sleep(0.3)
+                self.driver.execute_script("arguments[0].click();", continue_btn)
+                logger.info("Clicked 'Continue shopping' button on Amazon banner via script.")
+            except Exception:
+                try:
+                    continue_btn.click()
+                    logger.info("Clicked 'Continue shopping' button on Amazon banner via native click.")
+                except Exception as click_err:
+                    logger.warning(f"Could not click 'Continue shopping' button: {click_err}")
+            time.sleep(2.0)
+
+        # 2. Query Qty 1 base price via direct sbo link
+        qty1_url = f"{self.base_url}/dp/{asin}?th=1&qty=1&sbo=RZvfv%2F%2FHxDF%2BO5021pAnSA%3D%3D"
+        logger.info(f"Navigating to Qty 1 direct link: {qty1_url}")
+        try:
+            self.driver.get(qty1_url)
+            WebDriverWait(self.driver, 15).until(
+                EC.presence_of_element_located((By.TAG_NAME, "body"))
+            )
+        except Exception as nav_err:
+            result["error_msg"] = f"Failed to navigate to direct Qty 1 link: {nav_err}"
+            return result
+
+        time.sleep(1.8)
+        self.set_us_zip_code("77713")
+
+        # Check if another continue shopping button appeared
+        cs_check = self.find_continue_shopping_button()
+        if cs_check:
+            try:
+                self.driver.execute_script("arguments[0].click();", cs_check)
+                time.sleep(2.0)
+                self.driver.get(qty1_url)
+                time.sleep(1.8)
+            except Exception:
+                pass
+
+        # Extract base offer from main screen Buy Box
+        main_data = self.extract_offer_data()
+        base_price = main_data.get("price", 0.0)
+        base_seller = main_data.get("seller", "") or "Amazon"
+
+        if base_price <= 0.0:
+            base_price = parse_base_price(self.driver.page_source)
+
+        if base_price <= 0.0:
+            result["error_msg"] = "Base price not found on main screen via direct sbo link"
+            result["screenshot_path"] = self.capture_error_screenshot(asin, "no_price_sbo")
+            return result
+
+        result["price"] = base_price
+        result["status"] = "SUCCESS"
+        result["seller"] = base_seller
+
+        current_tier = {
+            "start_qty": 1,
+            "end_qty": 1,
+            "price": base_price,
+            "seller": base_seller
+        }
+        all_ranges = [current_tier]
+        observations = [{
+            "qty": 1, "price": base_price, "seller": base_seller
+        }]
+
+        # 3. Query Qty 2 up to max_quantity via direct sbo links
+        test_qtys = list(range(2, max_quantity + 1))
+        logger.info(f"Checking quantity discounts via direct sbo links for ASIN {asin} through Qty {max_quantity}...")
+
+        for qty in test_qtys:
+            try:
+                qty_url = f"{self.base_url}/dp/{asin}?th=1&qty={qty}&sbo=RZvfv%2F%2FHxDF%2BO5021pAnSA%3D%3D"
+                self.driver.get(qty_url)
+                time.sleep(1.8)
+
+                # Check for interstitial continue button if any
+                repeat_btn = self.find_continue_shopping_button()
+                if repeat_btn:
+                    try:
+                        self.driver.execute_script("arguments[0].click();", repeat_btn)
+                        time.sleep(1.5)
+                        self.driver.get(qty_url)
+                        time.sleep(1.8)
+                    except Exception:
+                        pass
+
+                offer_data = self.extract_offer_data()
+                price = offer_data.get("price", 0.0)
+                seller = offer_data.get("seller", "") or "Amazon"
+
+                if price <= 0.0:
+                    price = parse_base_price(self.driver.page_source)
+
+                if price > 0:
+                    observations.append({
+                        "qty": qty, "price": price, "seller": seller
+                    })
+                    if price == current_tier["price"] and seller == current_tier["seller"]:
+                        current_tier["end_qty"] = qty
+                    else:
+                        current_tier = {
+                            "start_qty": qty,
+                            "end_qty": qty,
+                            "price": price,
+                            "seller": seller
+                        }
+                        all_ranges.append(current_tier)
+                        logger.info(f"Price Change Detected at Qty {qty}: ${price:.2f} by '{seller}'")
+                        if len(all_ranges) - 1 >= 5:
+                            logger.info(f"Reached 5 price changes at Qty {qty}; stopping quantity check early.")
+                            break
+            except Exception as loop_err:
+                logger.warning(f"Error checking Qty {qty} via sbo link: {loop_err}")
+
+        # 4. Build B2B tiers
+        b2b_tiers = []
+        for idx, r in enumerate(all_ranges):
+            if r["start_qty"] > 1:
+                if r["start_qty"] == r["end_qty"]:
+                    desc = f"QTY {r['start_qty']} | ${r['price']:.2f} | {r['seller']}"
+                else:
+                    if idx == len(all_ranges) - 1 and observations[-1]["qty"] == max_quantity:
+                        desc = f"QTY {r['start_qty']}++ | ${r['price']:.2f} | {r['seller']}"
+                    else:
+                        desc = f"QTY {r['start_qty']}-{r['end_qty']} | ${r['price']:.2f} | {r['seller']}"
+                b2b_tiers.append({
+                    "qty": r["start_qty"],
+                    "price": r["price"],
+                    "desc": desc
+                })
+
+        result["b2b_tiers"] = b2b_tiers[:5]
+        result["observations"] = observations
+        result["scan_complete"] = bool(
+            observations and observations[-1]["qty"] == max_quantity
+        )
+        logger.info(f"Successfully scraped B2B Tiers via sbo links: {result['b2b_tiers']}")
+        return result
+
     def scrape_asin_details(
         self, asin: str, link: str = "", max_quantity: int = 30
     ) -> Dict[str, Any]:
@@ -715,8 +925,20 @@ class BusinessPrimeScraper:
         time.sleep(1.5)
         self.set_us_zip_code("77713")
 
+        # Check if Amazon Business showed a banner containing 'Continue shopping' button
+        continue_shopping_btn = self.find_continue_shopping_button()
+        if continue_shopping_btn:
+            logger.info(f"Amazon Business 'Continue shopping' banner detected for ASIN {asin}! Handling via continue button and direct sbo links...")
+            return self._scrape_via_sbo_links(asin, max_quantity, continue_shopping_btn)
+
         status = self.check_auth_or_captcha()
         if status != "OK":
+            # Double check if Continue shopping button appeared during or after captcha check
+            continue_shopping_btn = self.find_continue_shopping_button()
+            if continue_shopping_btn:
+                logger.info(f"Amazon Business 'Continue shopping' banner detected for ASIN {asin} during captcha check! Handling via continue button and direct sbo links...")
+                return self._scrape_via_sbo_links(asin, max_quantity, continue_shopping_btn)
+
             result["status"] = status
             result["error_msg"] = f"Verification block: {status}"
             result["screenshot_path"] = self.capture_error_screenshot(asin, status.lower())
