@@ -347,6 +347,7 @@ class BusinessPrimeScraper:
     def __init__(self, driver: webdriver.Chrome):
         self.driver = driver
         self.base_url = "https://www.amazon.com"
+        self.use_sbo_mode: bool = False
 
     def ensure_helpers(self):
         try:
@@ -695,27 +696,68 @@ class BusinessPrimeScraper:
             logger.warning("Direct offers-panel URL did not open the AOD panel: %s", error)
         return False
 
-    def find_continue_shopping_button(self):
+    def is_continue_shopping_page(self) -> bool:
         """
-        Finds a 'Continue shopping' button on the page if an Amazon interstitial/captcha banner is present.
-        Returns the WebElement if found and displayed, or None.
+        Determines whether the current page is Amazon's 'Continue shopping' interstitial/captcha screen.
+        Matches the exact interstitial showing 'Click the button below to continue shopping'
+        and a yellow 'Continue shopping' button.
         """
         try:
-            elements = self.driver.find_elements(
-                By.CSS_SELECTOR,
-                "button, a, input[type='submit'], input[type='button'], [role='button'], .a-button-text, .a-button-input, span.a-button-inner"
-            )
-            for el in elements:
-                try:
+            body_text = (self.driver.find_element(By.TAG_NAME, "body").text or "").lower()
+        except Exception:
+            try:
+                body_text = (self.driver.page_source or "").lower()
+            except Exception:
+                body_text = ""
+
+        # Primary check: exact phrase from Amazon's notice box
+        if "click the button below to continue shopping" in body_text:
+            return True
+
+        # Secondary check: 'continue shopping' button on a minimal challenge page
+        if "continue shopping" in body_text and (
+            "click the button" in body_text or len(body_text) < 2500
+        ):
+            return True
+
+        return False
+
+    def find_continue_shopping_button(self):
+        """
+        Finds a 'Continue shopping' button or submit element on the page.
+        Returns the WebElement if found, or None.
+        """
+        selectors = [
+            "input[type='submit']",
+            "button",
+            ".a-button-input",
+            "form button",
+            "a.a-button-text",
+            ".a-button",
+            "span.a-button-inner",
+            "[role='button']",
+        ]
+        for sel in selectors:
+            try:
+                elements = self.driver.find_elements(By.CSS_SELECTOR, sel)
+                for el in elements:
                     if not el.is_displayed():
                         continue
                     txt = (el.text or el.get_attribute("textContent") or el.get_attribute("value") or "").strip().lower()
                     if "continue shopping" in txt:
                         return el
+            except Exception:
+                continue
+
+        # If on the interstitial page and there is an input or button
+        if self.is_continue_shopping_page():
+            for sel in ["input[type='submit']", "button", ".a-button-input", "form"]:
+                try:
+                    el = self.driver.find_element(By.CSS_SELECTOR, sel)
+                    if el.is_displayed():
+                        return el
                 except Exception:
-                    continue
-        except Exception:
-            pass
+                    pass
 
         try:
             return self.driver.execute_script(
@@ -724,7 +766,7 @@ class BusinessPrimeScraper:
                 const matching = document.evaluate(xpath, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
                 for (let i = 0; i < matching.snapshotLength; i++) {
                     const el = matching.snapshotItem(i);
-                    const btn = el.closest('button, a, input, [role="button"], .a-button') || el;
+                    const btn = el.closest('button, a, input, form, [role="button"], .a-button') || el;
                     if (btn && btn.offsetWidth > 0 && btn.offsetHeight > 0) {
                         return btn;
                     }
@@ -736,15 +778,161 @@ class BusinessPrimeScraper:
             pass
         return None
 
+    def _click_continue_shopping_button(self) -> bool:
+        """
+        Robustly clicks the 'Continue shopping' button or submits its form.
+        Tries JavaScript targeted clicking/form submission first, followed by Selenium clicks.
+        """
+        logger.info("Attempting to click 'Continue shopping' button on Amazon interstitial...")
+        js_click_script = """
+        (function() {
+            // 1. Check for submit button or input inside form
+            const submitEls = document.querySelectorAll("input[type='submit'], button[type='submit'], .a-button-input, form button");
+            for (const el of submitEls) {
+                try {
+                    el.focus();
+                    el.click();
+                    return "clicked_submit_element";
+                } catch (e) {}
+            }
+
+            // 2. Elements with text containing 'continue shopping'
+            const allEls = document.querySelectorAll("button, a, input, [role='button'], .a-button, span.a-button-inner, span");
+            for (const el of allEls) {
+                const txt = (el.textContent || el.value || el.getAttribute('aria-label') || '').trim().toLowerCase();
+                if (txt === 'continue shopping' || txt.includes('continue shopping')) {
+                    const form = el.closest('form');
+                    const btn = el.closest('button, a, [role="button"]') ||
+                                el.querySelector('button, input, a') ||
+                                (form ? form.querySelector('input[type="submit"], button, .a-button-input') : null) ||
+                                el;
+                    try {
+                        btn.click();
+                        return "clicked_text_match";
+                    } catch (e) {}
+                    if (form) {
+                        try {
+                            form.submit();
+                            return "submitted_form";
+                        } catch (e) {}
+                    }
+                }
+            }
+
+            // 3. Any form on page
+            if (document.forms.length > 0) {
+                try {
+                    document.forms[0].submit();
+                    return "submitted_first_form";
+                } catch (e) {}
+            }
+            return null;
+        })();
+        """
+        try:
+            res = self.driver.execute_script(js_click_script)
+            if res:
+                logger.info(f"Successfully executed Continue shopping via JavaScript: {res}")
+                return True
+        except Exception as e:
+            logger.debug(f"JS Continue shopping script exception: {e}")
+
+        # Selenium fallback:
+        btn = self.find_continue_shopping_button()
+        if btn:
+            try:
+                self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", btn)
+                time.sleep(0.2)
+                self.driver.execute_script("arguments[0].click();", btn)
+                logger.info("Clicked 'Continue shopping' button via arguments[0].click()")
+                return True
+            except Exception:
+                try:
+                    btn.click()
+                    logger.info("Clicked 'Continue shopping' button via native click()")
+                    return True
+                except Exception as click_err:
+                    logger.warning(f"Native click failed: {click_err}")
+
+        # Direct form submit fallback via Selenium
+        try:
+            forms = self.driver.find_elements(By.TAG_NAME, "form")
+            if forms:
+                forms[0].submit()
+                logger.info("Submitted interstitial form directly via Selenium forms[0].submit()")
+                return True
+        except Exception as e:
+            logger.debug(f"Selenium form submit failed: {e}")
+
+        return False
+
+    def _wait_for_home_redirect(self, timeout: float = 12.0) -> bool:
+        """
+        Waits for Amazon Business to redirect to the home screen after clicking 'Continue shopping'.
+        """
+        logger.info("Waiting for Amazon Business to redirect to home screen...")
+        start_time = time.time()
+        while time.time() - start_time < timeout:
+            time.sleep(0.5)
+            try:
+                if not self.is_continue_shopping_page():
+                    logger.info(f"Redirected away from interstitial screen (URL: {self.driver.current_url})")
+                    return True
+            except Exception:
+                pass
+        logger.warning(f"Timed out after {timeout}s waiting for home screen redirect")
+        return False
+
+    def handle_continue_shopping_if_present(
+        self, reopen_url: Optional[str] = None, max_retries: int = 3
+    ) -> bool:
+        """
+        Checks if the Amazon 'Continue shopping' interstitial screen is displayed.
+        If displayed:
+          1. Sets self.use_sbo_mode = True (persistent across all onward products).
+          2. Clicks the 'Continue shopping' button.
+          3. Waits for redirect to the home screen.
+          4. If reopen_url is provided, re-opens the target link.
+          5. If the screen occurs more than once, repeats the sequence up to max_retries.
+        """
+        handled = False
+        for attempt in range(max_retries):
+            if not self.is_continue_shopping_page():
+                break
+
+            handled = True
+            self.use_sbo_mode = True
+            logger.info(
+                f"Amazon Business 'Continue shopping' screen detected (attempt {attempt + 1}/{max_retries})! "
+                "Clicking 'Continue shopping' button and enabling persistent SBO mode..."
+            )
+
+            self._click_continue_shopping_button()
+
+            # Wait for Amazon to move to home screen
+            self._wait_for_home_redirect(timeout=12.0)
+            time.sleep(2.5)
+
+            if reopen_url:
+                logger.info(f"Re-opening link after home screen redirection: {reopen_url}")
+                try:
+                    self.driver.get(reopen_url)
+                    time.sleep(2.0)
+                except Exception as nav_err:
+                    logger.error(f"Failed to reopen link {reopen_url}: {nav_err}")
+
+        return handled
+
     def _scrape_via_sbo_links(
         self, asin: str, max_quantity: int = 30, continue_btn=None
     ) -> Dict[str, Any]:
         """
-        Alternative scrape flow used ONLY when Amazon Business presents a banner with 'Continue shopping'.
-        Clicks the 'Continue shopping' button, then queries prices across quantities directly using:
+        Scrapes quantity discount tiers exclusively via direct sbo links:
         https://www.amazon.com/dp/{asin}?th=1&qty={qty}&sbo=RZvfv%2F%2FHxDF%2BO5021pAnSA%3D%3D
         Price and seller are read directly from the main screen buybox without opening the side panel.
+        Handles interstitial 'Continue shopping' screens whenever they appear.
         """
+        self.use_sbo_mode = True
         result = {
             "asin": asin,
             "status": "FAILED",
@@ -756,23 +944,13 @@ class BusinessPrimeScraper:
             "error_msg": ""
         }
 
-        # 1. Click the 'Continue shopping' button
-        if continue_btn:
-            try:
-                self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", continue_btn)
-                time.sleep(0.3)
-                self.driver.execute_script("arguments[0].click();", continue_btn)
-                logger.info("Clicked 'Continue shopping' button on Amazon banner via script.")
-            except Exception:
-                try:
-                    continue_btn.click()
-                    logger.info("Clicked 'Continue shopping' button on Amazon banner via native click.")
-                except Exception as click_err:
-                    logger.warning(f"Could not click 'Continue shopping' button: {click_err}")
-            time.sleep(2.0)
-
-        # 2. Query Qty 1 base price via direct sbo link
         qty1_url = f"{self.base_url}/dp/{asin}?th=1&qty=1&sbo=RZvfv%2F%2FHxDF%2BO5021pAnSA%3D%3D"
+
+        # 1. If currently on interstitial or continue_btn provided, resolve it first
+        if continue_btn or self.is_continue_shopping_page():
+            self.handle_continue_shopping_if_present()
+
+        # Always navigate to Qty 1 direct link
         logger.info(f"Navigating to Qty 1 direct link: {qty1_url}")
         try:
             self.driver.get(qty1_url)
@@ -782,20 +960,12 @@ class BusinessPrimeScraper:
         except Exception as nav_err:
             result["error_msg"] = f"Failed to navigate to direct Qty 1 link: {nav_err}"
             return result
-
         time.sleep(1.8)
-        self.set_us_zip_code("77713")
 
-        # Check if another continue shopping button appeared
-        cs_check = self.find_continue_shopping_button()
-        if cs_check:
-            try:
-                self.driver.execute_script("arguments[0].click();", cs_check)
-                time.sleep(2.0)
-                self.driver.get(qty1_url)
-                time.sleep(1.8)
-            except Exception:
-                pass
+        # Check if interstitial appeared after navigating to Qty 1 link
+        self.handle_continue_shopping_if_present(reopen_url=qty1_url)
+
+        self.set_us_zip_code("77713")
 
         # Extract base offer from main screen Buy Box
         main_data = self.extract_offer_data()
@@ -804,6 +974,16 @@ class BusinessPrimeScraper:
 
         if base_price <= 0.0:
             base_price = parse_base_price(self.driver.page_source)
+
+        if base_price <= 0.0:
+            # Check if interstitial appeared again before giving up
+            if self.is_continue_shopping_page():
+                self.handle_continue_shopping_if_present(reopen_url=qty1_url)
+                main_data = self.extract_offer_data()
+                base_price = main_data.get("price", 0.0)
+                base_seller = main_data.get("seller", "") or "Amazon"
+                if base_price <= 0.0:
+                    base_price = parse_base_price(self.driver.page_source)
 
         if base_price <= 0.0:
             result["error_msg"] = "Base price not found on main screen via direct sbo link"
@@ -835,16 +1015,8 @@ class BusinessPrimeScraper:
                 self.driver.get(qty_url)
                 time.sleep(1.8)
 
-                # Check for interstitial continue button if any
-                repeat_btn = self.find_continue_shopping_button()
-                if repeat_btn:
-                    try:
-                        self.driver.execute_script("arguments[0].click();", repeat_btn)
-                        time.sleep(1.5)
-                        self.driver.get(qty_url)
-                        time.sleep(1.8)
-                    except Exception:
-                        pass
+                # Check if interstitial continue button appeared at this quantity
+                self.handle_continue_shopping_if_present(reopen_url=qty_url)
 
                 offer_data = self.extract_offer_data()
                 price = offer_data.get("price", 0.0)
@@ -907,6 +1079,15 @@ class BusinessPrimeScraper:
         Respects dynamic max_quantity calculated from product package weight.
         """
         max_quantity = max(1, min(30, int(max_quantity)))
+
+        # Persistent SBO Mode: if previously triggered by Continue Shopping screen,
+        # all onward products MUST use direct sbo links until bot is restarted!
+        if self.use_sbo_mode:
+            logger.info(
+                f"Persistent SBO mode active: checking ASIN {asin} exclusively via sbo links without side panel."
+            )
+            return self._scrape_via_sbo_links(asin, max_quantity)
+
         result = {
             "asin": asin,
             "status": "FAILED",
@@ -923,21 +1104,32 @@ class BusinessPrimeScraper:
             return result
 
         time.sleep(1.5)
-        self.set_us_zip_code("77713")
 
-        # Check if Amazon Business showed a banner containing 'Continue shopping' button
-        continue_shopping_btn = self.find_continue_shopping_button()
-        if continue_shopping_btn:
-            logger.info(f"Amazon Business 'Continue shopping' banner detected for ASIN {asin}! Handling via continue button and direct sbo links...")
-            return self._scrape_via_sbo_links(asin, max_quantity, continue_shopping_btn)
+        # Check if Amazon Business showed the 'Continue shopping' interstitial screen
+        if self.is_continue_shopping_page():
+            logger.info(
+                f"Amazon Business 'Continue shopping' screen detected for ASIN {asin}! "
+                "Activating persistent SBO mode for this product and all onward products..."
+            )
+            self.use_sbo_mode = True
+            qty1_url = f"{self.base_url}/dp/{asin}?th=1&qty=1&sbo=RZvfv%2F%2FHxDF%2BO5021pAnSA%3D%3D"
+            self.handle_continue_shopping_if_present(reopen_url=qty1_url)
+            return self._scrape_via_sbo_links(asin, max_quantity)
+
+        self.set_us_zip_code("77713")
 
         status = self.check_auth_or_captcha()
         if status != "OK":
-            # Double check if Continue shopping button appeared during or after captcha check
-            continue_shopping_btn = self.find_continue_shopping_button()
-            if continue_shopping_btn:
-                logger.info(f"Amazon Business 'Continue shopping' banner detected for ASIN {asin} during captcha check! Handling via continue button and direct sbo links...")
-                return self._scrape_via_sbo_links(asin, max_quantity, continue_shopping_btn)
+            # Check if Continue shopping button appeared during or after captcha check
+            if self.is_continue_shopping_page():
+                logger.info(
+                    f"Amazon Business 'Continue shopping' screen detected during captcha check for ASIN {asin}! "
+                    "Activating persistent SBO mode for this product and all onward products..."
+                )
+                self.use_sbo_mode = True
+                qty1_url = f"{self.base_url}/dp/{asin}?th=1&qty=1&sbo=RZvfv%2F%2FHxDF%2BO5021pAnSA%3D%3D"
+                self.handle_continue_shopping_if_present(reopen_url=qty1_url)
+                return self._scrape_via_sbo_links(asin, max_quantity)
 
             result["status"] = status
             result["error_msg"] = f"Verification block: {status}"

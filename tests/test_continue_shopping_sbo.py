@@ -27,6 +27,66 @@ class TestContinueShoppingSbo(unittest.TestCase):
         btn = self.scraper.find_continue_shopping_button()
         self.assertIsNone(btn)
 
+    def test_is_continue_shopping_page_detection(self):
+        # 1. Exact phrase from blue info box in screenshot
+        mock_body = MagicMock()
+        mock_body.text = "Click the button below to continue shopping\nContinue shopping"
+        self.mock_driver.find_element.return_value = mock_body
+        self.assertTrue(self.scraper.is_continue_shopping_page())
+
+        # 2. Page without continue shopping
+        mock_body.text = "Amazon.com: Apple iPhone 15 Pro Max 256GB - Buy now"
+        self.assertFalse(self.scraper.is_continue_shopping_page())
+
+    def test_handle_continue_shopping_if_present_and_home_redirect(self):
+        # Setup: Page initially shows continue shopping interstitial
+        is_interstitial_states = [True, False]
+        def mock_is_cs():
+            if is_interstitial_states:
+                return is_interstitial_states.pop(0)
+            return False
+
+        with patch.object(self.scraper, "is_continue_shopping_page", side_effect=mock_is_cs), \
+             patch.object(self.scraper, "_click_continue_shopping_button", return_value=True) as mock_click, \
+             patch.object(self.scraper, "_wait_for_home_redirect", return_value=True) as mock_wait_home, \
+             patch("time.sleep"):
+
+            reopen_url = "https://www.amazon.com/dp/B0030C2DZK?th=1&qty=1&sbo=RZvfv%2F%2FHxDF%2BO5021pAnSA%3D%3D"
+            handled = self.scraper.handle_continue_shopping_if_present(reopen_url=reopen_url)
+
+            self.assertTrue(handled)
+            self.assertTrue(self.scraper.use_sbo_mode)
+            mock_click.assert_called_once()
+            mock_wait_home.assert_called_once()
+            self.mock_driver.get.assert_called_with(reopen_url)
+
+    def test_scrape_asin_details_activates_persistent_sbo_mode(self):
+        asin = "B0030C2DZK"
+        # Product 1 triggers the interstitial screen
+        with patch.object(self.scraper, "navigate_to_asin", return_value=True), \
+             patch.object(self.scraper, "is_continue_shopping_page", side_effect=[True, False]), \
+             patch.object(self.scraper, "handle_continue_shopping_if_present", return_value=True) as mock_handle, \
+             patch.object(self.scraper, "_scrape_via_sbo_links", return_value={"status": "SUCCESS", "price": 19.99, "b2b_tiers": []}) as mock_sbo, \
+             patch("time.sleep"):
+
+            self.assertFalse(self.scraper.use_sbo_mode)
+            res1 = self.scraper.scrape_asin_details(asin)
+            self.assertEqual(res1["status"], "SUCCESS")
+            # Persistent mode is now set to True!
+            self.assertTrue(self.scraper.use_sbo_mode)
+            mock_handle.assert_called_once()
+            mock_sbo.assert_called_once_with(asin, 30)
+
+        # Product 2 is processed: must bypass normal navigation and directly call _scrape_via_sbo_links!
+        asin2 = "B01N1ZHCGE"
+        with patch.object(self.scraper, "navigate_to_asin") as mock_nav2, \
+             patch.object(self.scraper, "_scrape_via_sbo_links", return_value={"status": "SUCCESS", "price": 47.82, "b2b_tiers": []}) as mock_sbo2:
+
+            res2 = self.scraper.scrape_asin_details(asin2)
+            self.assertEqual(res2["status"], "SUCCESS")
+            mock_nav2.assert_not_called()  # Did NOT navigate normally!
+            mock_sbo2.assert_called_once_with(asin2, 30)
+
     def test_scrape_via_sbo_links(self):
         asin = "B002NH01C0"
         max_quantity = 4
@@ -51,7 +111,8 @@ class TestContinueShoppingSbo(unittest.TestCase):
             return offer_data_by_qty.get(qty, {"price": 27.60, "seller": "BLOOM SKINS LLC"})
 
         with patch.object(self.scraper, "extract_offer_data", side_effect=mock_extract), \
-             patch.object(self.scraper, "find_continue_shopping_button", return_value=None), \
+             patch.object(self.scraper, "handle_continue_shopping_if_present", return_value=False), \
+             patch.object(self.scraper, "is_continue_shopping_page", return_value=False), \
              patch.object(self.scraper, "set_us_zip_code", return_value=True), \
              patch("time.sleep"):
 

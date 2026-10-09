@@ -222,9 +222,18 @@
     }
   }
 
+  function isContinueShoppingPage() {
+    const bodyText = (document.body ? document.body.innerText || "" : "").toLowerCase();
+    if (bodyText.includes("click the button below to continue shopping")) return true;
+    if (bodyText.includes("continue shopping") && (bodyText.includes("click the button") || bodyText.length < 2500)) {
+      return true;
+    }
+    return false;
+  }
+
   function findContinueShoppingButton() {
     const candidates = document.querySelectorAll(
-      "button, a, input[type='submit'], input[type='button'], [role='button'], .a-button-text, .a-button-input, span.a-button-inner"
+      "input[type='submit'], button, .a-button-input, form button, a, input[type='button'], [role='button'], .a-button-text, span.a-button-inner"
     );
     for (const el of candidates) {
       if (!visible(el)) continue;
@@ -234,19 +243,71 @@
     return null;
   }
 
+  function clickContinueShoppingButton() {
+    const submitInputs = document.querySelectorAll(
+      "input[type='submit'], button[type='submit'], .a-button-input, form button"
+    );
+    for (const btn of submitInputs) {
+      try {
+        btn.focus();
+        btn.click();
+        return true;
+      } catch (_e) {}
+    }
+    const candidates = document.querySelectorAll(
+      "button, a, input, [role='button'], .a-button, span.a-button-inner, span"
+    );
+    for (const el of candidates) {
+      const txt = compact(el.textContent || el.value || el.getAttribute("aria-label") || "").toLowerCase();
+      if (txt.includes("continue shopping")) {
+        const form = el.closest("form");
+        const clickable =
+          el.closest("button, a, [role='button']") ||
+          el.querySelector("button, input") ||
+          (form ? form.querySelector("input[type='submit'], button, .a-button-input") : null) ||
+          el;
+        try {
+          clickable.click();
+          return true;
+        } catch (_e) {}
+        if (form) {
+          try {
+            form.submit();
+            return true;
+          } catch (_e) {}
+        }
+      }
+    }
+    if (document.forms.length > 0) {
+      try {
+        document.forms[0].submit();
+        return true;
+      } catch (_e) {}
+    }
+    return false;
+  }
+
   try {
     if (!job || !job.asin) throw new Error("Missing bridge job");
     await sleep(1200);
-    const continueShoppingBtn = findContinueShoppingButton();
-    if (continueShoppingBtn) {
-      continueShoppingBtn.click();
-      await sleep(2000);
+    if (isContinueShoppingPage()) {
+      clickContinueShoppingButton();
+      await sleep(3500);
+      const sboUrl = `https://www.amazon.com/dp/${job.asin}?th=1&qty=1&sbo=RZvfv%2F%2FHxDF%2BO5021pAnSA%3D%3D`;
+      if (window.location.href !== sboUrl) {
+        window.location.href = sboUrl;
+        await sleep(2500);
+      }
     }
     if (!await ensureLocation(job.zip_code || "77713")) {
       return {status: "FAILED", error_msg: "Could not set Amazon delivery ZIP code"};
     }
     const blocked = authStatus();
     if (blocked !== "OK") {
+      if (isContinueShoppingPage()) {
+        clickContinueShoppingButton();
+        await sleep(3500);
+      }
       return {status: blocked, error_msg: `Verification block: ${blocked}`};
     }
 
