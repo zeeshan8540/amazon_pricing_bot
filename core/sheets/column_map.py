@@ -69,7 +69,7 @@ FIELD_ALIASES: Dict[str, List[str]] = {
     "asin": ["asin", "asins", "amazon asin", "product asin", "asin / product code", "item asin", "col asin", "asin / sku"],
     "link": ["amazon product url", "product url", "link", "url", "amazon link", "product link"],
     "item_number": ["source item number", "spr item number", "item number", "item #", "item code", "source sku", "supplier sku", "sku", "part number", "part #", "item", "source"],
-    "multiplier": ["quantity multiplier", "multiplier", "pack multiplier", "pack size", "pack qty", "unit multiplier", "multiplier x", "pack", "qty mult"],
+    "multiplier": ["quantity multiplier", "multiplier", "pack multiplier", "pack size", "pack qty", "unit multiplier", "multiplier x", "pack", "qty mult", "mult", "bundle", "bundle qty", "bundle size", "pack count", "units", "pack units", "pk"],
     "restriction": ["restriction status", "restriction", "brand restriction", "listing restriction", "gated"],
     "stock_status": ["stock status", "inventory status", "stock", "availability", "source stock", "warehouse stock", "status"],
     "title": ["product title", "title", "item title", "name", "product name", "item name", "item description", "products name", "products  name"],
@@ -268,6 +268,73 @@ def get_formula_columns() -> Dict[str, str]:
     return dict(FORMULA_COLUMNS)
 
 
+
+USER_COLUMN_PERMISSIONS: Dict[str, str] = {}
+EXPLICIT_USER_MAPPINGS: Dict[str, int] = {}
+
+
+def set_column_permission(column_letter: str, permission: str) -> None:
+    """Sets permission ('Read Only' or 'Read & Write') for a column letter."""
+    if column_letter:
+        col_clean = column_letter.strip().upper()
+        USER_COLUMN_PERMISSIONS[col_clean] = permission
+        if permission.strip().lower() == "read only":
+            FORMULA_COLUMNS[col_clean] = "Read Only"
+        elif col_clean in FORMULA_COLUMNS and "read only" in str(FORMULA_COLUMNS[col_clean]).lower():
+            FORMULA_COLUMNS.pop(col_clean, None)
+
+
+def is_column_read_only(col_or_field: Any) -> bool:
+    """
+    Determines whether a column is Read Only (cannot be written to).
+    Accepts column letter (e.g. 'R'), column index (e.g. 18), or canonical field name (e.g. 'cost').
+    """
+    if not col_or_field:
+        return False
+
+    col_letter = ""
+    canonical = ""
+
+    if isinstance(col_or_field, int):
+        col_letter = index_to_col_letter(col_or_field)
+    elif isinstance(col_or_field, str):
+        col_str = col_or_field.strip().upper()
+        if re.fullmatch(r"[A-Z]{1,3}", col_str):
+            col_letter = col_str
+        else:
+            canonical = normalize_field_name(col_or_field)
+            if canonical:
+                col_idx = get_col_idx(canonical)
+                if col_idx > 0:
+                    col_letter = index_to_col_letter(col_idx)
+
+    # 1. Check USER_COLUMN_PERMISSIONS
+    if col_letter and col_letter in USER_COLUMN_PERMISSIONS:
+        if USER_COLUMN_PERMISSIONS[col_letter].strip().lower() == "read only":
+            return True
+
+    # 2. Check FORMULA_COLUMNS
+    if col_letter and col_letter in FORMULA_COLUMNS:
+        return True
+
+    # 3. Check MAPPED_COLUMNS_INFO
+    if col_letter:
+        for info in MAPPED_COLUMNS_INFO:
+            if info.get("column", "").upper() == col_letter:
+                perm = str(info.get("permission") or "").strip().lower()
+                if perm == "read only":
+                    return True
+
+    # 4. Check if field was configured as read-only by field name
+    if canonical:
+        for info in MAPPED_COLUMNS_INFO:
+            if normalize_field_name(info.get("fieldName", "")) == canonical:
+                perm = str(info.get("permission") or "").strip().lower()
+                if perm == "read only":
+                    return True
+
+    return False
+
 def load_column_mappings(mappings_input: Any = None) -> Dict[str, int]:
     """
     Loads dynamic column mappings in real time from:
@@ -276,10 +343,11 @@ def load_column_mappings(mappings_input: Any = None) -> Dict[str, int]:
     3. column_mappings.json file in working directory
     Supports direct formulas written in Field Name / Custom Identifier or Notes.
     """
-    global MAPPED_COLUMNS_INFO, DIRECT_COLUMN_FORMULAS, FORMULA_COLUMNS
+    global MAPPED_COLUMNS_INFO, DIRECT_COLUMN_FORMULAS, FORMULA_COLUMNS, EXPLICIT_USER_MAPPINGS
     MAPPED_COLUMNS_INFO.clear()
     DIRECT_COLUMN_FORMULAS.clear()
     FORMULA_COLUMNS.clear()
+    EXPLICIT_USER_MAPPINGS.clear()
 
     raw_mappings = None
 
@@ -311,6 +379,8 @@ def load_column_mappings(mappings_input: Any = None) -> Dict[str, int]:
             notes = str(item.get("notes") or "").strip()
             col_letter = str(col_val).strip().upper()
             col_idx = col_letter_to_index(col_letter)
+            if col_letter and permission:
+                USER_COLUMN_PERMISSIONS[col_letter] = permission
 
             MAPPED_COLUMNS_INFO.append({
                 "column": col_letter,
@@ -351,6 +421,7 @@ def load_column_mappings(mappings_input: Any = None) -> Dict[str, int]:
             canonical = normalize_field_name(field_name)
             if canonical and col_idx > 0:
                 ACTIVE_COL_POSITIONS[canonical] = col_idx
+                EXPLICIT_USER_MAPPINGS[canonical] = col_idx
 
     sync_global_columns()
 
@@ -375,15 +446,16 @@ def load_column_mappings(mappings_input: Any = None) -> Dict[str, int]:
 def load_column_mappings_from_headers(headers: List[str]) -> Dict[str, int]:
     """
     Dynamically maps any user's Google Sheet columns from their header row strings.
-    Automatically handles two-phase layout:
-      Phase 1 (before QTY/Disc): Base metrics (Price, Cost, Shipping, Landed Cost, Profit, Base ROI)
-      Phase 2 (from QTY/Disc onward): Discount Tiers (QTY, Dis Unit Price, Shipping, LB, Total Price, Tier Cost, Tier Total Cost, Tier Profit, %age OFF, Tier ROI)
+    Preserves user-defined custom column mappings and explicit permissions (Read Only).
+    Recognizes Multiplier column across multiple header naming variations.
     """
-    global MAPPED_COLUMNS_INFO, DIRECT_COLUMN_FORMULAS, FORMULA_COLUMNS, ACTIVE_COL_POSITIONS
+    global MAPPED_COLUMNS_INFO, DIRECT_COLUMN_FORMULAS, FORMULA_COLUMNS, ACTIVE_COL_POSITIONS, USER_COLUMN_PERMISSIONS
     if not headers or not isinstance(headers, list):
         return dict(ACTIVE_COL_POSITIONS)
 
-    # Clear previous sheet's column positions so different accounts/sheets never bleed into each other
+    # Save existing in-app user-defined permissions before discovery
+    saved_user_permissions = dict(USER_COLUMN_PERMISSIONS)
+
     ACTIVE_COL_POSITIONS.clear()
     MAPPED_COLUMNS_INFO.clear()
     in_discount_tier_zone = False
@@ -404,6 +476,8 @@ def load_column_mappings_from_headers(headers: List[str]) -> Dict[str, int]:
             # Base Qty 1 Section
             if cleaned_str in ("lb", "weight", "lbs", "weightlbs", "itemweight"):
                 ACTIVE_COL_POSITIONS["weight"] = col_idx
+            elif cleaned_str in ("multiplier", "packmultiplier", "quantitymultiplier", "packsize", "packqty", "unitmultiplier", "multiplierx", "pack", "qtymult", "mult", "bundle", "bundleqty", "bundlesize", "packcount", "units", "packunits", "pk"):
+                ACTIVE_COL_POSITIONS["multiplier"] = col_idx
             elif cleaned_str in ("price", "baseprice", "targetprice", "scprice", "amazonprice"):
                 ACTIVE_COL_POSITIONS["price"] = col_idx
             elif cleaned_str in ("amazonfees", "amazonfee", "referralfee", "fees", "fee", "netrevenue", "netpayout", "payout"):
@@ -439,67 +513,88 @@ def load_column_mappings_from_headers(headers: List[str]) -> Dict[str, int]:
                 ACTIVE_COL_POSITIONS["bsr"] = col_idx
         else:
             # Quantity Discount Tier Section
-            tier_match = re.search(r'tier\s*([1-5])\s*(desc|description|qty|quantity|price|roi)', header_str.lower())
-            if tier_match:
-                tier_num = tier_match.group(1)
-                field_type = tier_match.group(2)
-                if "desc" in field_type:
-                    role = f"tier{tier_num}_desc"
-                elif "qty" in field_type:
-                    role = f"tier{tier_num}_qty"
-                elif "price" in field_type:
-                    role = f"tier{tier_num}_price"
-                elif "roi" in field_type:
-                    role = f"tier{tier_num}_roi"
-                ACTIVE_COL_POSITIONS[role] = col_idx
-            elif cleaned_str in ("botrundate", "rundate", "lastrundate", "date"):
-                ACTIVE_COL_POSITIONS["bot_run_date"] = col_idx
-            elif cleaned_str in ("botruntime", "runtime", "lastruntime", "time"):
-                ACTIVE_COL_POSITIONS["bot_run_time"] = col_idx
-            elif cleaned_str in ("decisionreason", "decisionstatus", "pricingdecision", "reason"):
-                ACTIVE_COL_POSITIONS["decision_reason"] = col_idx
-            elif cleaned_str in ("updatedresult", "updateresult", "result", "status", "updatestatus"):
-                ACTIVE_COL_POSITIONS["updated_result"] = col_idx
-            elif cleaned_str in ("disc", "discount"):
-                ACTIVE_COL_POSITIONS["disc"] = col_idx
-            elif cleaned_str in ("qty", "quantity", "tempqty"):
-                ACTIVE_COL_POSITIONS["temp_qty"] = col_idx
-            elif cleaned_str in ("disunitprice", "tempprice", "discountunitprice"):
-                ACTIVE_COL_POSITIONS["temp_price"] = col_idx
-            elif cleaned_str in ("shipping", "tiershipping"):
-                ACTIVE_COL_POSITIONS["tier_shipping"] = col_idx
-            elif cleaned_str in ("lb", "lbs", "tierlb", "tierweight"):
-                ACTIVE_COL_POSITIONS["tier_weight"] = col_idx
-            elif cleaned_str in ("totalprice", "tierrevenue"):
-                ACTIVE_COL_POSITIONS["tier_revenue"] = col_idx
-            elif cleaned_str in ("disprice", "discountprice", "tierdisprice"):
-                ACTIVE_COL_POSITIONS["tier_dis_price"] = col_idx
-            elif cleaned_str in ("cost", "tiercost", "discost"):
-                ACTIVE_COL_POSITIONS["tier_cost"] = col_idx
-            elif cleaned_str in ("totalcost", "tiertotalcost"):
-                ACTIVE_COL_POSITIONS["tier_total_cost"] = col_idx
-            elif cleaned_str in ("profit", "tierprofit"):
-                ACTIVE_COL_POSITIONS["tier_profit"] = col_idx
-            elif cleaned_str in ("ageoff", "percentoff", "percentageoff", "pctoff", "off"):
-                ACTIVE_COL_POSITIONS["tier_pct_off"] = col_idx
-            elif cleaned_str in ("roi", "roi%", "tierroi", "calculatedroi"):
-                ACTIVE_COL_POSITIONS["roi"] = col_idx
-                ACTIVE_COL_POSITIONS["tier_roi"] = col_idx
+            if cleaned_str in ("multiplier", "packmultiplier", "quantitymultiplier", "packsize", "packqty", "unitmultiplier", "multiplierx", "pack", "qtymult", "mult", "bundle", "bundleqty", "bundlesize", "packcount", "units", "packunits", "pk"):
+                ACTIVE_COL_POSITIONS["multiplier"] = col_idx
+            else:
+                tier_match = re.search(r'tier\s*([1-5])\s*(desc|description|qty|quantity|price|roi)', header_str.lower())
+                if tier_match:
+                    tier_num = tier_match.group(1)
+                    field_type = tier_match.group(2)
+                    if "desc" in field_type:
+                        role = f"tier{tier_num}_desc"
+                    elif "qty" in field_type:
+                        role = f"tier{tier_num}_qty"
+                    elif "price" in field_type:
+                        role = f"tier{tier_num}_price"
+                    elif "roi" in field_type:
+                        role = f"tier{tier_num}_roi"
+                    ACTIVE_COL_POSITIONS[role] = col_idx
+                elif cleaned_str in ("botrundate", "rundate", "lastrundate", "date"):
+                    ACTIVE_COL_POSITIONS["bot_run_date"] = col_idx
+                elif cleaned_str in ("botruntime", "runtime", "lastruntime", "time"):
+                    ACTIVE_COL_POSITIONS["bot_run_time"] = col_idx
+                elif cleaned_str in ("decisionreason", "decisionstatus", "pricingdecision", "reason"):
+                    ACTIVE_COL_POSITIONS["decision_reason"] = col_idx
+                elif cleaned_str in ("updatedresult", "updateresult", "result", "status", "updatestatus"):
+                    ACTIVE_COL_POSITIONS["updated_result"] = col_idx
+                elif cleaned_str in ("disc", "discount"):
+                    ACTIVE_COL_POSITIONS["disc"] = col_idx
+                elif cleaned_str in ("qty", "quantity", "tempqty"):
+                    ACTIVE_COL_POSITIONS["temp_qty"] = col_idx
+                elif cleaned_str in ("disunitprice", "tempprice", "discountunitprice"):
+                    ACTIVE_COL_POSITIONS["temp_price"] = col_idx
+                elif cleaned_str in ("shipping", "tiershipping"):
+                    ACTIVE_COL_POSITIONS["tier_shipping"] = col_idx
+                elif cleaned_str in ("lb", "lbs", "tierlb", "tierweight"):
+                    ACTIVE_COL_POSITIONS["tier_weight"] = col_idx
+                elif cleaned_str in ("totalprice", "tierrevenue"):
+                    ACTIVE_COL_POSITIONS["tier_revenue"] = col_idx
+                elif cleaned_str in ("disprice", "discountprice", "tierdisprice"):
+                    ACTIVE_COL_POSITIONS["tier_dis_price"] = col_idx
+                elif cleaned_str in ("cost", "tiercost", "discost"):
+                    ACTIVE_COL_POSITIONS["tier_cost"] = col_idx
+                elif cleaned_str in ("totalcost", "tiertotalcost"):
+                    ACTIVE_COL_POSITIONS["tier_total_cost"] = col_idx
+                elif cleaned_str in ("profit", "tierprofit"):
+                    ACTIVE_COL_POSITIONS["tier_profit"] = col_idx
+                elif cleaned_str in ("ageoff", "percentoff", "percentageoff", "pctoff", "off"):
+                    ACTIVE_COL_POSITIONS["tier_pct_off"] = col_idx
+                elif cleaned_str in ("roi", "roi%", "tierroi", "calculatedroi"):
+                    ACTIVE_COL_POSITIONS["roi"] = col_idx
+                    ACTIVE_COL_POSITIONS["tier_roi"] = col_idx
 
         # Track metadata for this header column
         col_letter = index_to_col_letter(col_idx)
         is_formula_col = "formula" in header_str.lower() or header_str.startswith("=") or any(w in header_str.lower() for w in ["roi", "profit", "margin", "total cost", "total price", "%age off", "dis price", "discount unit price"])
+        
+        # User in-app permission always takes highest priority
+        if col_letter in saved_user_permissions:
+            col_permission = saved_user_permissions[col_letter]
+        else:
+            col_permission = "Read Only" if is_formula_col else "Read & Write"
+
         MAPPED_COLUMNS_INFO.append({
             "column": col_letter,
             "col_idx": col_idx,
             "fieldName": header_str,
-            "permission": "Read Only" if is_formula_col else "Read & Write",
+            "permission": col_permission,
             "notes": "",
         })
-        if is_formula_col:
-            FORMULA_COLUMNS[col_letter] = header_str
+        USER_COLUMN_PERMISSIONS[col_letter] = col_permission
+        if col_permission.strip().lower() == "read only":
+            FORMULA_COLUMNS[col_letter] = header_str or "Read Only"
         if header_str.startswith("="):
             DIRECT_COLUMN_FORMULAS[col_letter] = header_str
+
+    # Re-apply any explicit user in-app column mappings (e.g. from column_mappings.json)
+    for field_key, user_idx in EXPLICIT_USER_MAPPINGS.items():
+        if user_idx > 0:
+            ACTIVE_COL_POSITIONS[field_key] = user_idx
+
+    # Fall back to default positions only for fields that were neither detected in headers nor explicitly mapped
+    for field_key, default_idx in DEFAULT_COL_POSITIONS.items():
+        if field_key not in ACTIVE_COL_POSITIONS:
+            ACTIVE_COL_POSITIONS[field_key] = default_idx
 
     sync_global_columns()
     logger.info("Discovered %d columns from sheet headers (%d recognized semantic fields)", len(headers), len(ACTIVE_COL_POSITIONS))
@@ -511,12 +606,27 @@ load_column_mappings()
 
 
 def parse_multiplier(val: Any) -> int:
-    """Parses quantity multiplier from Col F (e.g. 'x6' -> 6, 'X1' -> 1)."""
-    if not val:
+    """
+    Parses quantity multiplier from sheet column (e.g. 'x6' -> 6, 'X1' -> 1, '2' -> 2).
+    If nothing is written in that column, returns 1 (x1).
+    Sanity checks against stray 5-digit numbers (e.g. BSR 60423).
+    """
+    if val is None:
         return 1
-    val_str = str(val).lower().strip()
-    match = re.search(r'\d+', val_str)
-    return int(match.group(0)) if match else 1
+    val_str = str(val).strip().lower()
+    if not val_str or val_str in ("", "-", "x", "x1", "1", "n/a", "none", "null", "#value!", "#n/a", "#ref!", "#div/0!"):
+        return 1
+    match = re.search(r'\b\d+\b', val_str) or re.search(r'\d+', val_str)
+    if match:
+        num = int(match.group(0))
+        if 1 <= num <= 500:
+            return num
+        logger.warning(
+            "Multiplier cell value %r produced unreasonable number %d (>500); defaulting to x1.",
+            val, num,
+        )
+        return 1
+    return 1
 
 
 def parse_percent_to_float(val: Any) -> float:

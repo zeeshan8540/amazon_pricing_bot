@@ -9,6 +9,7 @@ import json
 from config.settings import settings
 from core.sheets.sheets_client import SheetsClient
 from core.sheets.writer import SheetsWriter
+from core.sheets.column_map import is_column_read_only
 from core.browser.gologin_session import GoLoginSession
 from core.browser.chrome_profile import ChromeProfileSession
 from core.scraper.business_prime import BusinessPrimeScraper
@@ -1162,13 +1163,20 @@ def main():
                         )
 
                     try:
+                        cost_to_write = None
+                        weight_to_write = None
+                        if not args.buybox_discounts_only and not is_column_read_only("cost"):
+                            cost_to_write = row.get("cost") or row.get("source_cost")
+                        if not args.buybox_discounts_only and not is_column_read_only("weight"):
+                            weight_to_write = row.get("weight_lbs")
+
                         sheets_writer.write_row_all_data(
                             row_idx=row_idx,
                             output_data=output_data,
                             stock_status=row.get("stock_status"),
                             original_stock_status=row.get("original_stock_status"),
-                            weight_lbs=row.get("weight_lbs"),
-                            cost=row.get("cost") or row.get("source_cost"),
+                            weight_lbs=weight_to_write,
+                            cost=cost_to_write,
                         )
                     except Exception as sheet_err:
                         logger.error(
@@ -1295,14 +1303,16 @@ def main():
                         )
                         try:
                             unit_cost = float(row.get("cost") or row.get("source_cost") or row.get("prime_cost") or 0.0)
-                            if unit_cost <= 0:
+                            # In BuyBox and discounts only process, bot has no concern with SPR unit cost;
+                            # cost is strictly read from the sheet to calculate ROI%.
+                            if unit_cost <= 0 and not args.buybox_discounts_only:
                                 spr_unit_cost = float(row.get("unit_price") or row.get("source_unit_price") or 0.0)
                                 if spr_unit_cost > 0:
                                     mult = int(row.get("multiplier") or 1)
                                     unit_cost = round(spr_unit_cost * mult, 2)
                                     row["cost"] = unit_cost
                                     row["source_cost"] = unit_cost
-                                    logger.info(f"Row {row_idx}: Calculated cost=${unit_cost:.2f} from SPR unit price ${spr_unit_cost:.2f} * Column F multiplier x{mult}")
+                                    logger.info(f"Row {row_idx}: Calculated cost=${unit_cost:.2f} from SPR unit price ${spr_unit_cost:.2f} * multiplier x{mult}")
                                     logger.info(f"Row {row_idx}: Stored cost=${unit_cost:.2f} in memory for single-call batch write.")
                             weight = float(row.get("weight_lbs") or row.get("weight") or 0.0)
                             if qty > 1:
@@ -1790,13 +1800,22 @@ def main():
                 # F. Write ALL row data in 1 SINGLE API Call!
                 row["output_data"] = output_data
                 try:
+                    # In BuyBox and discounts only process, bot has no concern with cost or SPR metrics:
+                    # cost is only read to calculate ROI%, never written or replaced!
+                    cost_to_write = None
+                    weight_to_write = None
+                    if not args.buybox_discounts_only and not is_column_read_only("cost"):
+                        cost_to_write = row.get("cost") or row.get("source_cost")
+                    if not args.buybox_discounts_only and not is_column_read_only("weight"):
+                        weight_to_write = row.get("weight_lbs")
+
                     sheets_writer.write_row_all_data(
                         row_idx=row_idx,
                         output_data=output_data,
                         stock_status=row.get("stock_status"),
                         original_stock_status=row.get("original_stock_status"),
-                        weight_lbs=row.get("weight_lbs"),
-                        cost=row.get("cost") or row.get("source_cost"),
+                        weight_lbs=weight_to_write,
+                        cost=cost_to_write,
                         tiers_data=sheet_tiers if 'sheet_tiers' in locals() else None,
                     )
                     save_checkpoint(RUN_ID, row_idx)
@@ -1931,13 +1950,20 @@ def main():
 
                     row["output_data"] = output_data
                     try:
+                        cost_to_write = None
+                        weight_to_write = None
+                        if not args.buybox_discounts_only and not is_column_read_only("cost"):
+                            cost_to_write = row.get("cost") or row.get("source_cost")
+                        if not args.buybox_discounts_only and not is_column_read_only("weight"):
+                            weight_to_write = row.get("weight_lbs")
+
                         sheets_writer.write_row_all_data(
                             row_idx=row_idx,
                             output_data=output_data,
                             stock_status=row.get("stock_status"),
                             original_stock_status=row.get("original_stock_status"),
-                            weight_lbs=row.get("weight_lbs"),
-                            cost=row.get("cost") or row.get("source_cost"),
+                            weight_lbs=weight_to_write,
+                            cost=cost_to_write,
                         )
                         save_checkpoint(RUN_ID, row_idx)
                     except Exception:

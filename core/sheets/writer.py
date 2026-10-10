@@ -13,7 +13,7 @@ from config.constants import (
     TIER_WRITE_END_COL,
     TIER_WRITE_START_COL,
 )
-from core.sheets.column_map import output_data_to_row_updates
+from core.sheets.column_map import output_data_to_row_updates, is_column_read_only, get_col_idx, index_to_col_letter
 from typing import Dict, Any, List
 
 logger = logging.getLogger("bot.sheets_writer")
@@ -65,6 +65,12 @@ class SheetsWriter:
                 logger.warning(
                     f"Google Sheets API call failed on attempt {attempt}/{max_attempts}: {e}"
                 )
+                err_str = str(e).lower()
+                if "403" in err_str or "permission" in err_str or "protected" in err_str:
+                    logger.warning(
+                        "Google Sheets permission restriction encountered: target cell/range is protected. Skipping write."
+                    )
+                    return None
                 if attempt == max_attempts:
                     raise
                 try:
@@ -136,8 +142,13 @@ class SheetsWriter:
         """Write calculated pack cost (SPR unit cost * Col F multiplier) to Column R only."""
         if cost <= 0:
             raise ValueError("Source cost must be positive")
-        cost_range = f"{SOURCE_COST_COL}{row_idx}:{SOURCE_COST_COL}{row_idx}"
-        self._validate_range(cost_range, SOURCE_COST_COL, SOURCE_COST_COL)
+        cost_col_idx = get_col_idx("cost") or col_letter_to_index(SOURCE_COST_COL)
+        cost_col = index_to_col_letter(cost_col_idx)
+        if is_column_read_only(cost_col) or is_column_read_only("cost"):
+            logger.info("Row %s: Cost column (%s) is Read Only; skipping write_source_cost.", row_idx, cost_col)
+            return
+        cost_range = f"{cost_col}{row_idx}:{cost_col}{row_idx}"
+        self._validate_range(cost_range, cost_col, cost_col)
         logger.info("Writing calculated pack cost to row %s Column R: $%.2f", row_idx, cost)
         def _do_write():
             self.sheet.update(cost_range, [[round(float(cost), 2)]])
@@ -290,33 +301,44 @@ class SheetsWriter:
         payload = []
 
         # 1. Column I (Stock / BuyBox / Discounts / Preserved Status)
+        stock_col_idx = get_col_idx("stock_status") or col_letter_to_index(STOCK_STATUS_COL)
+        stock_col_letter = index_to_col_letter(stock_col_idx)
         if stock_status is not None:
-            new_val = str(stock_status or "").strip()
-            orig_val = str(original_stock_status or "").strip() if original_stock_status is not None else None
-
-            # Only append Column I to payload if it explicitly changed from the original status.
-            # Use case-insensitive comparison to avoid rewriting when only casing differs
-            # (e.g. 'DISCOUNTS' vs 'Discounts' should be treated as equal to prevent churn).
-            changed = orig_val is None or new_val.casefold() != orig_val.casefold()
-            if changed:
-                range_i = f"{STOCK_STATUS_COL}{row_idx}:{STOCK_STATUS_COL}{row_idx}"
-                self._validate_range(range_i, STOCK_STATUS_COL, STOCK_STATUS_COL)
-                payload.append({"range": range_i, "values": [[new_val]]})
-                logger.info(f"Row {row_idx}: Updating Column I status {orig_val!r} -> {new_val!r}")
+            if is_column_read_only(stock_col_letter) or is_column_read_only("stock_status"):
+                logger.info(f"Row {row_idx}: Stock status column ({stock_col_letter}) is marked Read Only; preserving existing cell.")
             else:
-                logger.info(f"Row {row_idx}: Column I status {orig_val!r} is unchanged; preserving existing cell in Google Sheets.")
+                new_val = str(stock_status or "").strip()
+                orig_val = str(original_stock_status or "").strip() if original_stock_status is not None else None
+                changed = orig_val is None or new_val.casefold() != orig_val.casefold()
+                if changed:
+                    range_i = f"{stock_col_letter}{row_idx}:{stock_col_letter}{row_idx}"
+                    self._validate_range(range_i, stock_col_letter, stock_col_letter)
+                    payload.append({"range": range_i, "values": [[new_val]]})
+                    logger.info(f"Row {row_idx}: Updating Column {stock_col_letter} status {orig_val!r} -> {new_val!r}")
+                else:
+                    logger.info(f"Row {row_idx}: Column {stock_col_letter} status {orig_val!r} is unchanged; preserving existing cell.")
 
         # 2. Column M (Weight)
+        weight_col_idx = get_col_idx("weight") or col_letter_to_index(SOURCE_WEIGHT_COL)
+        weight_col_letter = index_to_col_letter(weight_col_idx)
         if weight_lbs is not None and float(weight_lbs) >= 0:
-            range_m = f"{SOURCE_WEIGHT_COL}{row_idx}:{SOURCE_WEIGHT_COL}{row_idx}"
-            self._validate_range(range_m, SOURCE_WEIGHT_COL, SOURCE_WEIGHT_COL)
-            payload.append({"range": range_m, "values": [[round(float(weight_lbs), 4)]]})
+            if is_column_read_only(weight_col_letter) or is_column_read_only("weight"):
+                logger.info(f"Row {row_idx}: Weight column ({weight_col_letter}) is marked Read Only; preserving existing sheet cell.")
+            else:
+                range_m = f"{weight_col_letter}{row_idx}:{weight_col_letter}{row_idx}"
+                self._validate_range(range_m, weight_col_letter, weight_col_letter)
+                payload.append({"range": range_m, "values": [[round(float(weight_lbs), 4)]]})
 
         # 3. Column R (Cost)
+        cost_col_idx = get_col_idx("cost") or col_letter_to_index(SOURCE_COST_COL)
+        cost_col_letter = index_to_col_letter(cost_col_idx)
         if cost is not None and float(cost) > 0:
-            range_r = f"{SOURCE_COST_COL}{row_idx}:{SOURCE_COST_COL}{row_idx}"
-            self._validate_range(range_r, SOURCE_COST_COL, SOURCE_COST_COL)
-            payload.append({"range": range_r, "values": [[round(float(cost), 2)]]})
+            if is_column_read_only(cost_col_letter) or is_column_read_only("cost"):
+                logger.info(f"Row {row_idx}: Cost column ({cost_col_letter}) is marked Read Only; preserving existing sheet cell.")
+            else:
+                range_r = f"{cost_col_letter}{row_idx}:{cost_col_letter}{row_idx}"
+                self._validate_range(range_r, cost_col_letter, cost_col_letter)
+                payload.append({"range": range_r, "values": [[round(float(cost), 2)]]})
 
         # 4. Range AI:BB (B2B Tiers)
         if tiers_data is not None and len(tiers_data) > 0:
