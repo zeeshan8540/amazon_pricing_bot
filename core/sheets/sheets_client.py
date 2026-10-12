@@ -18,7 +18,7 @@ from core.sheets.column_map import (
     get_mapped_columns_count,
     get_direct_column_formulas,
 )
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 
 logger = logging.getLogger("bot.sheets_client")
 
@@ -169,6 +169,194 @@ class SheetsClient:
             len(worklist), start_row, end_row,
         )
         return worklist
+
+
+    def relocate_row(
+        self,
+        expected_asin: str,
+        preferred_row: int,
+        expected_title: str = "",
+        window: int = 300,
+    ) -> Optional[int]:
+        """
+        Dynamically finds the current row index of expected_asin in Google Sheets.
+        Handles cases where rows were deleted or inserted above preferred_row.
+        Uses expected_title to disambiguate if multiple rows share the same ASIN.
+        Returns the resolved 1-based row index, or None if the product was deleted from the sheet.
+        """
+        asin_clean = str(expected_asin or "").strip().upper()
+        if not asin_clean or preferred_row <= 0:
+            return preferred_row
+
+        if not hasattr(self.sheet, "get"):
+            return preferred_row
+
+        asin_col_idx = get_col_idx("asin")
+        if asin_col_idx <= 0:
+            return preferred_row
+        asin_col_letter = get_col_letter("asin") or index_to_col_letter(asin_col_idx)
+
+        # 1. Search a window of ±window rows around preferred_row (single fast API call)
+        first_row = max(1, preferred_row - window)
+        last_row = preferred_row + window
+        range_name = f"{asin_col_letter}{first_row}:{asin_col_letter}{last_row}"
+
+        matches = []
+        try:
+            window_vals = self.sheet.get(range_name) or []
+            for offset, cell_row in enumerate(window_vals):
+                val = str(cell_row[0] if cell_row else "").strip().upper()
+                if val == asin_clean:
+                    matches.append(first_row + offset)
+        except Exception as win_err:
+            logger.debug("Window ASIN search failed for range %s: %s", range_name, win_err)
+
+        # 2. If no match in the window, search the entire ASIN column
+        if not matches and hasattr(self.sheet, "col_values"):
+            try:
+                full_col = self.sheet.col_values(asin_col_idx) or []
+                for idx, cell_val in enumerate(full_col, 1):
+                    val = str(cell_val or "").strip().upper()
+                    if val == asin_clean:
+                        matches.append(idx)
+            except Exception as col_err:
+                logger.debug("Full column ASIN search failed: %s", col_err)
+
+        # 3. If product is completely missing from the sheet (deleted by user)
+        if not matches:
+            return None
+
+        # 4. If exactly one match found, return it
+        if len(matches) == 1:
+            return matches[0]
+
+        # 5. Multiple matches (duplicate ASIN in sheet): Disambiguate using Title if available
+        if expected_title:
+            title_col_idx = get_col_idx("title")
+            if title_col_idx > 0:
+                title_col_letter = get_col_letter("title") or index_to_col_letter(title_col_idx)
+                norm_expected_title = re.sub(r'[^a-z0-9]', '', expected_title.lower())
+                best_match = None
+                for candidate_row in matches:
+                    try:
+                        title_val = self.sheet.get(f"{title_col_letter}{candidate_row}")
+                        if title_val and title_val[0]:
+                            cand_title_str = re.sub(r'[^a-z0-9]', '', str(title_val[0][0]).lower())
+                            if norm_expected_title and (norm_expected_title in cand_title_str or cand_title_str in norm_expected_title):
+                                best_match = candidate_row
+                                break
+                    except Exception:
+                        pass
+                if best_match:
+                    return best_match
+
+        # Fallback for duplicates: pick nearest row to preferred_row
+        return min(matches, key=lambda r: abs(r - preferred_row))
+
+    def get_live_row_data(self, row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """
+        Fetches live row data from Google Sheets right before processing.
+        1. Verifies that the row still contains the expected ASIN.
+        2. If rows shifted (due to deletion or insertion), dynamically relocates to the current row.
+        3. If the product was deleted from Google Sheets, returns None.
+        4. Parses all live values (Cost, Multiplier, LB, Stock Status, Restriction, Price, Title, MOQ, BSR)
+           using the active dynamic column mapping.
+        """
+        expected_asin = str(row.get("asin") or "").strip().upper()
+        expected_title = str(row.get("title") or "").strip()
+        preferred_row = int(row.get("row_idx", 0))
+
+        if preferred_row <= 0 or not expected_asin or not hasattr(self.sheet, "row_values"):
+            return dict(row)
+
+        try:
+            asin_col_idx = get_col_idx("asin")
+            # 1. Fetch live row values at preferred_row (1 single API call)
+            live_vals = self.sheet.row_values(preferred_row)
+            current_asin = ""
+            if 0 < asin_col_idx <= len(live_vals):
+                current_asin = str(live_vals[asin_col_idx - 1] or "").strip().upper()
+
+            target_row = preferred_row
+            # 2. Check if ASIN matches preferred_row
+            if current_asin != expected_asin:
+                logger.info(
+                    "Row %d ASIN check: expected '%s', found '%s'. Relocating row in sheet...",
+                    preferred_row, expected_asin, current_asin or "(blank)",
+                )
+                relocated = self.relocate_row(
+                    expected_asin=expected_asin,
+                    preferred_row=preferred_row,
+                    expected_title=expected_title,
+                )
+                if relocated is None:
+                    logger.warning(
+                        "Product ASIN %s (originally Row %d) was DELETED from Google Sheets.",
+                        expected_asin, preferred_row,
+                    )
+                    return None
+                target_row = relocated
+                live_vals = self.sheet.row_values(target_row)
+                logger.info(
+                    "Relocated ASIN %s from Row %d -> Row %d in Google Sheets.",
+                    expected_asin, preferred_row, target_row,
+                )
+
+            # 3. Parse all live fields from the verified sheet row
+            live_input_data = row_to_input_data(target_row, live_vals)
+
+            # 4. Merge live fields while preserving any run metadata
+            updated_row = dict(row)
+            updated_row.update(live_input_data)
+            updated_row["row_idx"] = target_row
+            return updated_row
+
+        except Exception as e:
+            logger.warning(
+                "Could not refresh live row for row %d (ASIN %s): %s. Proceeding with in-memory data.",
+                preferred_row, expected_asin, e,
+            )
+            return dict(row)
+
+    def verify_or_relocate_row(
+        self,
+        expected_asin: str,
+        preferred_row: int,
+        expected_title: str = "",
+    ) -> Optional[int]:
+        """
+        Quick pre-write verification to confirm expected_asin is still at preferred_row.
+        If rows shifted during scraping, returns the relocated row index.
+        If the row was deleted from the sheet, returns None.
+        """
+        asin_clean = str(expected_asin or "").strip().upper()
+        if not asin_clean or preferred_row <= 0 or not hasattr(self.sheet, "get"):
+            return preferred_row
+
+        try:
+            asin_col_idx = get_col_idx("asin")
+            if asin_col_idx <= 0:
+                return preferred_row
+            asin_col_letter = get_col_letter("asin") or index_to_col_letter(asin_col_idx)
+            cell_vals = self.sheet.get(f"{asin_col_letter}{preferred_row}")
+            current_asin = str(cell_vals[0][0] if cell_vals and cell_vals[0] else "").strip().upper()
+
+            if current_asin == asin_clean:
+                return preferred_row
+
+            # Row shifted during scrape! Relocate
+            logger.info(
+                "Pre-write verification: Row %d now contains '%s', expected '%s'. Relocating write target...",
+                preferred_row, current_asin or "(blank)", asin_clean,
+            )
+            return self.relocate_row(
+                expected_asin=asin_clean,
+                preferred_row=preferred_row,
+                expected_title=expected_title,
+            )
+        except Exception as e:
+            logger.warning("Pre-write row verification failed: %s. Using row %d.", e, preferred_row)
+            return preferred_row
 
     def read_recalculated_row_metrics(self, row_idx: int) -> dict:
         """

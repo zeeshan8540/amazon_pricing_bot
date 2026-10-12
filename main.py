@@ -201,6 +201,12 @@ def run_seller_only(worklist, sheets_client, sheets_writer, dry_run=False):
         updater = SellerCentralExtensionUpdater(bridge=bridge, dry_run=dry_run)
         failed = False
         for row in worklist:
+            # Live row refresh & relocation check
+            live_row = sheets_client.get_live_row_data(row)
+            if live_row is None:
+                logger.warning("Seller-only: skipping row %s (ASIN %s was deleted from Google Sheets).", row.get("row_idx"), row.get("asin"))
+                continue
+            row = live_row
             row_idx = row["row_idx"]
             asin = row["asin"]
             restriction = product_restriction_status(row)
@@ -505,6 +511,12 @@ def run_spr_sync(worklist, sheets_client, sheets_writer, dry_run=False):
             bridge=seller_bridge, dry_run=dry_run
         )
         for row in worklist:
+            # Live row refresh & relocation check
+            live_row = sheets_client.get_live_row_data(row)
+            if live_row is None:
+                logger.warning("SPR-sync: skipping row %s (ASIN %s was deleted from Google Sheets).", row.get("row_idx"), row.get("asin"))
+                continue
+            row = live_row
             row_idx = row["row_idx"]
             asin = row["asin"]
             restriction = product_restriction_status(row)
@@ -949,6 +961,15 @@ def main():
                     break
 
             for idx, row in enumerate(worklist):
+                # 1. Live row refresh & relocation check (Cost, Multiplier, LB, Status, Row shifts)
+                live_row = sheets_client.get_live_row_data(row)
+                if live_row is None:
+                    logger.warning(
+                        "Skipping row %s: ASIN %s was deleted or removed from Google Sheets.",
+                        row.get("row_idx"), row.get("asin"),
+                    )
+                    continue
+                row = live_row
                 row_idx = row["row_idx"]
                 asin = row["asin"]
                 multiplier = row["multiplier"]
@@ -1177,6 +1198,8 @@ def main():
                             original_stock_status=row.get("original_stock_status"),
                             weight_lbs=weight_to_write,
                             cost=cost_to_write,
+                            expected_asin=asin,
+                            expected_title=row.get("title"),
                         )
                     except Exception as sheet_err:
                         logger.error(
@@ -1817,6 +1840,8 @@ def main():
                         weight_lbs=weight_to_write,
                         cost=cost_to_write,
                         tiers_data=sheet_tiers if 'sheet_tiers' in locals() else None,
+                        expected_asin=asin,
+                        expected_title=row.get("title"),
                     )
                     save_checkpoint(RUN_ID, row_idx)
                     logger.info(
@@ -1964,6 +1989,8 @@ def main():
                             original_stock_status=row.get("original_stock_status"),
                             weight_lbs=weight_to_write,
                             cost=cost_to_write,
+                            expected_asin=asin,
+                            expected_title=row.get("title"),
                         )
                         save_checkpoint(RUN_ID, row_idx)
                     except Exception:

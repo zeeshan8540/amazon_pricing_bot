@@ -292,7 +292,23 @@ class SheetsWriter:
         weight_lbs: float = None,
         cost: float = None,
         tiers_data: List[Dict[str, Any]] = None,
+        expected_asin: str = None,
+        expected_title: str = None,
     ):
+        # Pre-write verification: relocate write row if rows shifted during scraping
+        if expected_asin and hasattr(self.sheets_client, "verify_or_relocate_row"):
+            verified_row = self.sheets_client.verify_or_relocate_row(
+                expected_asin=expected_asin,
+                preferred_row=row_idx,
+                expected_title=expected_title or "",
+            )
+            if verified_row is None:
+                logger.warning(
+                    "Product ASIN %s was deleted from Google Sheets before writing results. Skipping write to prevent corrupting another product.",
+                    expected_asin,
+                )
+                return None
+            row_idx = verified_row
         """
         Batches all updates for a single row (Column I, M, R, Range AI:BB, and Range BC:BF)
         into EXACTLY ONE Google Sheets API call to prevent rate-limit quota issues.

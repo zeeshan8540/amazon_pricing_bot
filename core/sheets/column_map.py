@@ -693,6 +693,9 @@ def row_to_input_data(row_idx: int, row_values: List[Any]) -> Dict[str, Any]:
         "multiplier": multiplier,
         "current_price": price,
         "cost": cost,
+        "source_cost": cost,
+        "moq": get_val(get_col_idx("moq")),
+        "bsr": get_val(get_col_idx("bsr")),
     }
 
 
