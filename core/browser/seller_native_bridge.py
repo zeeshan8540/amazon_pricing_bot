@@ -134,6 +134,7 @@ class SellerCentralNativeBridgeSession:
                     "Seller Central native helper did not connect. Reload the extension "
                     "and verify its Native Messaging host is installed."
                 )
+            self.reload_extension()
             raise TimeoutError(
                 f"Seller Central did not finish SKU {sku} within {self.timeout} seconds"
             )
@@ -178,6 +179,7 @@ class SellerCentralNativeBridgeSession:
                         raise RuntimeError("Native extension returned an invalid inventory result")
                     return result
                 time.sleep(0.25)
+            self.reload_extension()
             raise TimeoutError(
                 f"Seller Central did not finish inventory update for {sku} within {self.timeout} seconds"
             )
@@ -189,6 +191,25 @@ class SellerCentralNativeBridgeSession:
                     self.job_path.unlink()
                 except FileNotFoundError:
                     pass
+
+    def reload_extension(self):
+        """Request the Chrome extension to reload itself and reset its tab state."""
+        try:
+            reload_job = {
+                "id": "reload_" + uuid.uuid4().hex,
+                "type": "RELOAD_EXTENSION",
+            }
+            self._atomic_json(self.job_path, reload_job)
+            time.sleep(1.5)
+            try:
+                current = self._read_json(self.job_path)
+                if current and current.get("type") == "RELOAD_EXTENSION":
+                    self.job_path.unlink()
+            except OSError:
+                pass
+            logger.info("Sent reload command to Seller Central extension.")
+        except Exception as exc:
+            logger.warning("Failed to send reload command to extension: %s", exc)
 
     def stop(self):
         try:

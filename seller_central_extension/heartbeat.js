@@ -1,20 +1,17 @@
-// Wake the extension service worker. The worker uses Native Messaging, so this
-// does not make any network request and never interacts with the proxy.
-let heartbeatTimer = null;
-
+// Wake the extension service worker safely. Never abort the interval on transient errors.
 function wakeNativeBridge() {
-  if (!chrome.runtime || !chrome.runtime.id) {
-    if (heartbeatTimer !== null) clearInterval(heartbeatTimer);
-    heartbeatTimer = null;
-    return;
-  }
   try {
-    chrome.runtime.sendMessage({type: "SELLER_BRIDGE_WAKE"});
-  } catch (_error) {
-    if (heartbeatTimer !== null) clearInterval(heartbeatTimer);
-    heartbeatTimer = null;
-  }
+    if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.id) {
+      const res = chrome.runtime.sendMessage({type: "SELLER_BRIDGE_WAKE"});
+      if (res && typeof res.catch === "function") {
+        res.catch(() => {});
+      }
+    }
+  } catch (_) {}
 }
 
 wakeNativeBridge();
-heartbeatTimer = setInterval(wakeNativeBridge, 3000);
+if (!window.__SELLER_HEARTBEAT_ACTIVE) {
+  window.__SELLER_HEARTBEAT_ACTIVE = true;
+  setInterval(wakeNativeBridge, 3000);
+}

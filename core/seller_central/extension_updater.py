@@ -178,9 +178,14 @@ class SellerCentralExtensionUpdater:
                 logger.error("Seller Central extension update attempt %s failed: %s", attempt, exc)
                 if attempt < max_attempts:
                     logger.warning(
-                        "Seller Central update error for SKU %s. Refreshing page and retrying (Attempt 2/2)...",
+                        "Seller Central update error for SKU %s. Reloading extension and retrying (Attempt 2/2)...",
                         sku,
                     )
+                    try:
+                        if hasattr(self.bridge, "reload_extension"):
+                            self.bridge.reload_extension()
+                    except Exception:
+                        pass
                     import time
                     time.sleep(3.0)
                 else:

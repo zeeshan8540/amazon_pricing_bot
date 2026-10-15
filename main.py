@@ -938,6 +938,12 @@ def main():
         while True:
             loop_cycle += 1
             if loop_cycle > 1:
+                if seller_bridge and hasattr(seller_bridge, "reload_extension"):
+                    try:
+                        logger.info("[Loop Mode] Requesting clean Seller Central extension reload for cycle #%d...", loop_cycle)
+                        seller_bridge.reload_extension()
+                    except Exception as loop_reload_err:
+                        logger.warning("[Loop Mode] Failed to reload extension for cycle #%d: %s", loop_cycle, loop_reload_err)
                 logger.info(
                     "=== [Loop Mode] Completed commanded products. Restarting immediately from row %d (Total %d products) ===",
                     start_row,
@@ -979,7 +985,7 @@ def main():
                 run_started_at = datetime.now()
                 output_data = {
                     "bot_run_date": run_started_at.strftime("%Y-%m-%d"),
-                    "bot_run_time": run_started_at.strftime("%H:%M:%S"),
+                    "bot_run_time": run_started_at.strftime("%I:%M:%S %p"),
                     "decision_reason": "",
                 }
 
@@ -1881,7 +1887,7 @@ def main():
                     run_started_at = datetime.now()
                     output_data = dict(row.get("output_data", {}) or {})
                     output_data["bot_run_date"] = run_started_at.strftime("%Y-%m-%d")
-                    output_data["bot_run_time"] = run_started_at.strftime("%H:%M:%S")
+                    output_data["bot_run_time"] = run_started_at.strftime("%I:%M:%S %p")
                     output_data["decision_reason"] = "[Pass 2 Retry] "
                     logger.info(f"--- [Pass 2 Retry] Row {row_idx} | ASIN: {asin} | Current SC Price: ${current_sc_price:.2f} ---")
 

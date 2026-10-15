@@ -26,12 +26,25 @@ function validJob(job) {
   }
 }
 
+async function discardActiveTab() {
+  try {
+    const stored = await chrome.storage.local.get("sellerCentralTabId");
+    if (stored.sellerCentralTabId) {
+      try {
+        await chrome.tabs.remove(stored.sellerCentralTabId);
+      } catch (_) {}
+      await chrome.storage.local.remove("sellerCentralTabId");
+    }
+  } catch (_) {}
+  tabOperationsCount = 0;
+}
+
 async function getTab(url) {
   const stored = await chrome.storage.local.get("sellerCentralTabId");
   if (stored.sellerCentralTabId) {
     try {
       const tab = await chrome.tabs.get(stored.sellerCentralTabId);
-      if (tab) {
+      if (tab && !tab.discarded) {
         await chrome.tabs.update(tab.id, {url, active: true});
         return tab.id;
       }
@@ -42,7 +55,7 @@ async function getTab(url) {
   const tabs = await chrome.tabs.query({url: "https://sellercentral.amazon.com/*"});
   if (tabs.length >= 1) {
     // Prefer any non-Seller-University tab
-    const validTabs = tabs.filter(t => !String(t.url || "").includes("/learn/") && !String(t.url || "").includes("university"));
+    const validTabs = tabs.filter(t => !String(t.url || "").includes("/learn/") && !String(t.url || "").includes("university") && !t.discarded);
     const chosen = validTabs[0] || tabs[0];
     await chrome.storage.local.set({sellerCentralTabId: chosen.id});
     await chrome.tabs.update(chosen.id, {url, active: true});
@@ -59,7 +72,7 @@ async function getTab(url) {
   return tab.id;
 }
 
-function waitForTab(tabId, expectedUrl = null, timeoutMs = 60000) {
+function waitForTab(tabId, expectedUrl = null, timeoutMs = 25000) {
   return new Promise((resolve, reject) => {
     let timeout;
     let navStarted = false;
@@ -102,10 +115,10 @@ function waitForTab(tabId, expectedUrl = null, timeoutMs = 60000) {
           return;
         }
       } catch (_) {}
-      reject(new Error("Seller Central page did not finish loading"));
+      reject(new Error("Seller Central page did not finish loading within 25s"));
     }, timeoutMs);
 
-    // Only fallback check after at least 1800ms to allow navigation to start
+    // Fallback check after 1800ms to allow navigation to start
     setTimeout(() => {
       chrome.tabs.get(tabId).then((tab) => {
         if (tab.status === "complete" && (!expectedUrl || String(tab.url || "").includes("sellerBridgeRun"))) {
@@ -143,27 +156,126 @@ async function runJob(job) {
   return candidates[0];
 }
 
+const JOB_TIMEOUT_MS = 60000;
+const WATCHDOG_TIMEOUT_MS = 75000;
+const MAX_TAB_OPERATIONS = 25;
+
+let tabOperationsCount = 0;
+let consecutiveFailures = 0;
+let currentJob = null;
+let jobStartTime = 0;
 let lastCompletedJobId = null;
 
+function withTimeout(promise, ms, errorMsg) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(errorMsg || `Operation timed out after ${ms}ms`));
+    }, ms);
+    promise
+      .then((val) => {
+        clearTimeout(timer);
+        resolve(val);
+      })
+      .catch((err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+  });
+}
+
+async function forceResetJobState(reason) {
+  console.warn(`[SELLER_BRIDGE] Force resetting bridge state: ${reason}`);
+  processing = false;
+  currentJob = null;
+  jobStartTime = 0;
+  await discardActiveTab();
+}
+
 async function handleNativeMessage(message) {
-  if (!message || message.type !== "job" || processing) return;
+  if (!message) return;
+
+  // 1. Explicit reload or reset command from host/Python
+  if (
+    message.type === "reload" ||
+    message.type === "RELOAD_EXTENSION" ||
+    message.job?.type === "RELOAD_EXTENSION"
+  ) {
+    console.log("[SELLER_BRIDGE] Received reload command. Discarding tab and reloading extension...");
+    await discardActiveTab();
+    try {
+      chrome.runtime.reload();
+    } catch (_) {}
+    return;
+  }
+
+  // Ping messages from host or keepalive
+  if (message.type === "ping") return;
+
+  if (message.type !== "job") return;
   const job = message.job;
-  if (!job || !job.id || job.id === lastCompletedJobId) return;
+  if (!job || !job.id) return;
+  if (job.id === lastCompletedJobId) return;
+
+  // 2. Prevent deadlocks: if already processing, check if the previous job exceeded timeout
+  if (processing) {
+    if (jobStartTime > 0 && Date.now() - jobStartTime > JOB_TIMEOUT_MS) {
+      console.warn("[SELLER_BRIDGE] Previous job hung past timeout. Clearing state for incoming job...");
+      await forceResetJobState("Previous job timed out upon arrival of new job");
+    } else {
+      console.warn("[SELLER_BRIDGE] Extension is currently processing job:", currentJob?.id);
+      return;
+    }
+  }
+
   processing = true;
+  currentJob = job;
+  jobStartTime = Date.now();
+
   let result;
   try {
-    result = await runJob(job);
+    result = await withTimeout(
+      runJob(job),
+      JOB_TIMEOUT_MS,
+      `Seller Central did not finish SKU ${job.sku} within ${JOB_TIMEOUT_MS / 1000}s in browser tab`
+    );
     lastCompletedJobId = job.id;
+    consecutiveFailures = 0;
+    tabOperationsCount++;
   } catch (error) {
+    consecutiveFailures++;
+    const errMsg = String(error && error.message ? error.message : error);
     result = {
       status: "FAILED",
-      error_msg: String(error && error.message ? error.message : error),
+      error_msg: errMsg,
     };
-  }
-  try {
-    nativePort?.postMessage({type: "result", id: job?.id, result});
+    console.warn(`[SELLER_BRIDGE] Job ${job.id} for SKU ${job.sku} failed: ${errMsg}`);
+    // Immediately discard the corrupted tab so next attempt starts completely fresh
+    await discardActiveTab();
+
+    // If 2 failures happen in a row, auto-reload extension to clear all leaks
+    if (consecutiveFailures >= 2) {
+      console.warn("[SELLER_BRIDGE] Multiple consecutive failures. Scheduling clean auto-reload...");
+      setTimeout(() => {
+        try {
+          chrome.runtime.reload();
+        } catch (_) {}
+      }, 1000);
+    }
   } finally {
+    try {
+      nativePort?.postMessage({type: "result", id: job?.id, result});
+    } catch (sendErr) {
+      console.error("[SELLER_BRIDGE] Failed to post message to nativePort:", sendErr);
+    }
     processing = false;
+    currentJob = null;
+    jobStartTime = 0;
+
+    // Periodic tab recycling every MAX_TAB_OPERATIONS to keep memory clean in loop mode
+    if (tabOperationsCount >= MAX_TAB_OPERATIONS) {
+      console.log(`[SELLER_BRIDGE] Processed ${tabOperationsCount} jobs on tab. Recycling tab to prevent memory bloat...`);
+      await discardActiveTab();
+    }
   }
 }
 
@@ -192,6 +304,44 @@ function connectNative() {
     reconnectTimer = setTimeout(connectNative, 3000);
   }
 }
+
+// Watchdog: recovers extension if any operation hangs past WATCHDOG_TIMEOUT_MS
+setInterval(async () => {
+  if (processing && jobStartTime > 0 && Date.now() - jobStartTime > WATCHDOG_TIMEOUT_MS) {
+    console.warn("[SELLER_BRIDGE] Watchdog triggered! Force recovering...");
+    const hungId = currentJob?.id;
+    await forceResetJobState("Watchdog triggered (>75s)");
+    if (hungId && nativePort) {
+      try {
+        nativePort.postMessage({
+          type: "result",
+          id: hungId,
+          result: {
+            status: "FAILED",
+            error_msg: "Extension watchdog aborted hung job after 75s",
+          },
+        });
+      } catch (_) {}
+    }
+    try {
+      chrome.runtime.reload();
+    } catch (_) {}
+  }
+}, 5000);
+
+// Port keep-alive every 15s to prevent service worker sleep or port disconnect
+setInterval(() => {
+  if (nativePort) {
+    try {
+      nativePort.postMessage({type: "ping"});
+    } catch (_) {
+      nativePort = null;
+      connectNative();
+    }
+  } else {
+    connectNative();
+  }
+}, 15000);
 
 try {
   chrome.alarms.create("sellerNativeReconnect", {periodInMinutes: 0.5});
