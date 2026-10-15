@@ -10,6 +10,7 @@ from config.settings import settings
 from core.sheets.sheets_client import SheetsClient
 from core.sheets.writer import SheetsWriter
 from core.sheets.column_map import is_column_read_only
+from core.pipeline.pipelined_worker import PipelinedSellerCentralWorker
 from core.browser.gologin_session import GoLoginSession
 from core.browser.chrome_profile import ChromeProfileSession
 from core.scraper.business_prime import BusinessPrimeScraper
@@ -100,6 +101,11 @@ logging.getLogger().addHandler(file_handler)
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Amazon Business Prime to Seller Central Repricing Bot")
+    parser.add_argument(
+        "--no-pipeline",
+        action="store_true",
+        help="Disable parallel pipelining between Business Prime scraping and Seller Central",
+    )
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -931,6 +937,23 @@ def main():
     else:
         updater = SellerCentralUpdater(dry_run=(dry_run or args.sheet_only))
 
+    # 3b. Initialize Parallel Pipelining Worker
+    is_parallel_capable = not (args.no_pipeline or args.seller_only or args.sheet_only or (sc_driver is not None and sc_driver == scraper_driver))
+    pipeline_worker = PipelinedSellerCentralWorker(
+        updater=updater,
+        sc_driver=sc_driver,
+        sc_session=sc_session,
+        sheets_writer=sheets_writer,
+        dry_run=(dry_run or args.sheet_only),
+        args=args,
+        run_id=RUN_ID,
+        save_checkpoint_fn=save_checkpoint,
+        is_column_read_only_fn=is_column_read_only,
+        seller_product_not_found_fn=seller_product_not_found,
+        mark_seller_product_not_listed_fn=mark_seller_product_not_listed,
+        queue_size=1 if is_parallel_capable else 0,
+    )
+
     # 4. Processing Loop
     loop_cycle = 0
     login_required_abort = False
@@ -997,16 +1020,17 @@ def main():
                         output_data["decision_reason"] = restriction
                         output_data["update_status"] = "NO_CHANGE"
                         output_data["error_message"] = ""
-                        try:
-                            sheets_writer.write_row_results(row_idx, output_data)
-                        except Exception as sheet_err:
-                            logger.error(
-                                "Failed to write restricted-row status for row %s: %s",
-                                row_idx,
-                                sheet_err,
-                            )
-                            continue
-                        save_checkpoint(RUN_ID, row_idx)
+                        task = {
+                            "row": row,
+                            "row_idx": row_idx,
+                            "asin": asin,
+                            "output_data": output_data,
+                            "is_restricted": True,
+                        }
+                        if is_parallel_capable:
+                            pipeline_worker.submit(task)
+                        else:
+                            pipeline_worker._process_task(task)
                         continue
                 
                     logger.info(f"--- Processing row {row_idx} | ASIN: {asin} | Current SC Price: ${current_sc_price:.2f} | Multiplier: x{multiplier} ---")
@@ -1592,215 +1616,32 @@ def main():
                     output_data["decision_reason"] = reason
                     output_data["seller_central_price_before"] = current_sc_price
 
-                    inventory_ok = True
-                    inventory_result = None
-                    combined_seller_update = (
-                        seller_inventory_qty is not None
-                        and decision == "UPDATE"
-                        and sheet_sync_ok
-                    )
-                    if seller_inventory_qty is not None and not combined_seller_update:
-                        logger.info(
-                            "Row %s phase 4/4: setting Seller Central FBM inventory to %s...",
-                            row_idx,
-                            seller_inventory_qty,
-                        )
-                        if args.sheet_only:
-                            logger.info(
-                                "Sheet-only row %s: calculated FBM quantity is %s; "
-                                "Seller Central inventory remains unchanged.",
-                                row_idx,
-                                seller_inventory_qty,
-                            )
-                            inventory_result = {
-                                "status": "DRY_RUN_SKIPPED",
-                                "qty_after": seller_inventory_qty,
-                                "error_msg": "",
-                            }
-                        elif dry_run:
-                            inventory_result = {
-                                "status": "DRY_RUN_SKIPPED",
-                                "qty_after": seller_inventory_qty,
-                                "error_msg": "",
-                            }
-                        else:
-                            inventory_result = sc_session.submit_inventory_update(
-                                asin, seller_inventory_qty
-                            )
-                        inventory_ok = inventory_result.get("status") in (
-                            "SUCCESS", "DRY_RUN_SKIPPED"
-                        )
-                        output_data["seller_central_qty_after"] = inventory_result.get(
-                            "qty_after", seller_inventory_qty
-                        )
-                        if inventory_ok and not dry_run and not args.sheet_only:
-                            try:
-                                sync_sheet_stock_status(
-                                    sheets_writer,
-                                    row,
-                                    int(output_data["seller_central_qty_after"]),
-                                    is_buybox_qty1=is_buybox_qty1,
-                                    has_mega_discounts=has_mega_discounts,
-                                    is_unprofitable=is_unprofitable,
-                                )
-                            except Exception as exc:
-                                inventory_ok = False
-                                inventory_result["status"] = "FAILED"
-                                inventory_result["error_msg"] = (
-                                    "Seller inventory updated, but column I status sync failed: "
-                                    f"{exc}"
-                                )
-
-                    # F. Apply price/discount updates to Seller Central after inventory.
-                    if not inventory_ok:
-                        output_data["seller_central_price_after"] = current_sc_price
-                        if seller_product_not_found(inventory_result):
-                            mark_seller_product_not_listed(sheets_writer, row)
-                            output_data["decision"] = "NOT_LISTED"
-                            output_data["decision_reason"] = "No product found"
-                            output_data["update_status"] = "NOT_LISTED"
-                            output_data["error_message"] = "No product found"
-                            row_pipeline_complete = True
-                        else:
-                            output_data["update_status"] = "FAILED"
-                            output_data["error_message"] = str(
-                                inventory_result.get("error_msg") or "FBM inventory update failed"
-                            )
-                            output_data["decision_reason"] = (
-                                f"Seller Central inventory update failed: "
-                                f"{output_data['error_message']}"
-                            )
-                            logger.error(
-                                "Row %s Seller Central inventory update failed: %s",
-                                row_idx,
-                                output_data["error_message"],
-                            )
-                            row_pipeline_complete = False
-                    elif decision in ("UPDATE", "SKIP"):
-                        if not sheet_sync_ok:
-                            update_res = {
-                                "status": "FAILED",
-                                "price_after": current_sc_price,
-                                "qty_after": None,
-                                "error_msg": (
-                                    "Seller Central update was not attempted because the "
-                                    "collected discounts were not safely written and read back"
-                                ),
-                            }
-                        else:
-                            if combined_seller_update:
-                                logger.info(
-                                    "Row %s phase 4/4: updating FBM quantity, Standard/Business "
-                                    "Price, and verified discounts in one Seller Central ASIN search...",
-                                    row_idx,
-                                )
-                            else:
-                                logger.info(
-                                    "Row %s phase 4/4: applying Standard/Business Price and "
-                                    "verified sheet discounts in Seller Central...",
-                                    row_idx,
-                                )
-                            if args.sheet_only:
-                                logger.info(
-                                    "Sheet-only row %s: sheet data is complete; skipping "
-                                    "Standard Price, Business Price, inventory, and discount "
-                                    "updates in Seller Central.",
-                                    row_idx,
-                                )
-                                update_res = {
-                                    "status": "DRY_RUN_SKIPPED",
-                                    "price_before": current_sc_price,
-                                    "price_after": current_sc_price,
-                                    "qty_after": seller_inventory_qty,
-                                    "error_msg": "",
-                                }
-                            else:
-                                update_res = updater.update_listing(
-                                    asin,
-                                    price_to_push,
-                                    qty=seller_inventory_qty if combined_seller_update else None,
-                                    driver=sc_driver,
-                                    tiers_to_apply=b2b_results,
-                                    update_price=(decision == "UPDATE"),
-                                    unit_cost=unit_cost,
-                                    weight_lbs=weight,
-                                    target_roi=getattr(settings, "TARGET_ROI", 2.0),
-                                )
-                        if combined_seller_update:
-                            output_data["seller_central_qty_after"] = update_res.get(
-                                "qty_after", seller_inventory_qty
-                            )
-                            if (
-                                update_res.get("status") == "SUCCESS"
-                                and not dry_run
-                                and not args.sheet_only
-                            ):
-                                try:
-                                    sync_sheet_stock_status(
-                                        sheets_writer,
-                                        row,
-                                        int(output_data["seller_central_qty_after"]),
-                                        is_buybox_qty1=is_buybox_qty1,
-                                        has_mega_discounts=has_mega_discounts,
-                                        is_unprofitable=is_unprofitable,
-                                    )
-                                except Exception as exc:
-                                    update_res["status"] = "FAILED"
-                                    update_res["error_msg"] = (
-                                        "Combined Seller Central update succeeded, but "
-                                        f"column I status sync failed: {exc}"
-                                    )
-                        if seller_product_not_found(update_res):
-                            mark_seller_product_not_listed(sheets_writer, row)
-                            output_data["decision"] = "NOT_LISTED"
-                            output_data["decision_reason"] = "No product found"
-                            output_data["seller_central_price_after"] = current_sc_price
-                            output_data["seller_central_qty_after"] = None
-                            output_data["update_status"] = "NOT_LISTED"
-                            output_data["error_message"] = "No product found"
-                            row_pipeline_complete = True
-                        else:
-                            output_data["seller_central_price_after"] = update_res["price_after"]
-                            if seller_inventory_qty is None:
-                                output_data["seller_central_qty_after"] = update_res["qty_after"]
-                            output_data["update_status"] = update_res["status"]
-                            output_data["error_message"] = update_res["error_msg"]
-                            row_pipeline_complete = update_res["status"] in (
-                                "SUCCESS", "DRY_RUN_SKIPPED", "QUEUED_FLAT_FILE"
-                            )
-                            if not row_pipeline_complete:
-                                output_data["decision_reason"] = (
-                                    "Seller Central update failed: "
-                                    f"{update_res.get('error_msg') or update_res.get('status')}"
-                                )
-                                logger.error(
-                                    "Row %s Seller Central update failed [%s]: %s",
-                                    row_idx,
-                                    update_res.get("status"),
-                                    update_res.get("error_msg") or "No error message returned",
-                                )
+                    task = {
+                        "row": row,
+                        "row_idx": row_idx,
+                        "asin": asin,
+                        "current_sc_price": current_sc_price,
+                        "output_data": output_data,
+                        "ready_for_seller": True,
+                        "decision": decision,
+                        "reason": reason,
+                        "price_to_push": price_to_push,
+                        "b2b_results": b2b_results,
+                        "sheet_tiers": sheet_tiers,
+                        "sheet_sync_ok": sheet_sync_ok,
+                        "seller_inventory_qty": seller_inventory_qty,
+                        "combined_seller_update": (seller_inventory_qty is not None and decision == "UPDATE" and sheet_sync_ok),
+                        "inventory_ok": True,
+                        "inventory_result": None,
+                        "unprofitable_mega_discount_seen": unprofitable_mega_discount_seen,
+                        "unit_cost": unit_cost,
+                        "weight": weight,
+                        "target_roi": getattr(settings, "TARGET_ROI", 2.0),
+                    }
+                    if is_parallel_capable:
+                        pipeline_worker.submit(task)
                     else:
-                        # SKIP and review decisions are deliberately non-mutating.
-                        output_data["seller_central_price_after"] = current_sc_price
-                        output_data["update_status"] = (
-                            "DRY_RUN_SKIPPED" if dry_run
-                            else "SUCCESS" if inventory_result else "NO_CHANGE"
-                        )
-                        output_data["error_message"] = ""
-                        unprofitable_no_change = (
-                            decision == "FLAG_FOR_REVIEW"
-                            and reason.startswith("Unprofitable:")
-                        )
-                        row_pipeline_complete = inventory_ok and sheet_sync_ok and (
-                            decision in ("SKIP", "NO_CHANGE")
-                            or unprofitable_no_change
-                        )
-                        if unprofitable_no_change:
-                            logger.info(
-                                "Row %s is not profitable; no Seller Central change is "
-                                "needed. Continuing to the next product.",
-                                row_idx,
-                            )
+                        pipeline_worker._process_task(task)
 
                 else:
                     # Scrape failed (Captcha, Login block, or product 404)
@@ -1818,52 +1659,24 @@ def main():
                     output_data["error_message"] = scrape_res["error_msg"]
                     output_data["screenshot_link"] = scrape_res["screenshot_path"]
 
-                if args.sheet_only and row_pipeline_complete:
-                    output_data["decision_reason"] = (
-                        f"Sheet only: SPR data and {len(sheet_tiers)} collected Amazon "
-                        "Business price run(s) were written to Google Sheets; Seller "
-                        "Central was not changed."
-                    )
-                    output_data["update_status"] = "DRY_RUN_SKIPPED"
+                    task = {
+                        "row": row,
+                        "row_idx": row_idx,
+                        "asin": asin,
+                        "current_sc_price": current_sc_price,
+                        "output_data": output_data,
+                        "scrape_failed": True,
+                        "sheet_tiers": None,
+                    }
+                    if is_parallel_capable:
+                        pipeline_worker.submit(task)
+                    else:
+                        pipeline_worker._process_task(task)
 
-                # F. Write ALL row data in 1 SINGLE API Call!
-                row["output_data"] = output_data
-                try:
-                    # In BuyBox and discounts only process, bot has no concern with cost or SPR metrics:
-                    # cost is only read to calculate ROI%, never written or replaced!
-                    cost_to_write = None
-                    weight_to_write = None
-                    if not args.buybox_discounts_only and not is_column_read_only("cost"):
-                        cost_to_write = row.get("cost") or row.get("source_cost")
-                    if not args.buybox_discounts_only and not is_column_read_only("weight"):
-                        weight_to_write = row.get("weight_lbs")
-
-                    sheets_writer.write_row_all_data(
-                        row_idx=row_idx,
-                        output_data=output_data,
-                        stock_status=row.get("stock_status"),
-                        original_stock_status=row.get("original_stock_status"),
-                        weight_lbs=weight_to_write,
-                        cost=cost_to_write,
-                        tiers_data=sheet_tiers if 'sheet_tiers' in locals() else None,
-                        expected_asin=asin,
-                        expected_title=row.get("title"),
-                    )
-                    save_checkpoint(RUN_ID, row_idx)
-                    logger.info(
-                        "Row %s pipeline completed [%s] in 1 API call; moving to the next product.",
-                        row_idx,
-                        output_data.get("update_status", "COMPLETED"),
-                    )
-                except Exception as sheet_err:
-                    logger.error(
-                        f"Failed to write log results for row {row_idx} to Google Sheets: {sheet_err}"
-                    )
-                    save_checkpoint(RUN_ID, row_idx)
-                    logger.info(
-                        "Row %s pipeline completed (checkpoint saved); moving to the next product.",
-                        row_idx,
-                    )
+            # Wait for all queued items in Pass 1 to finish Seller Central and Google Sheets writes
+            if is_parallel_capable:
+                logger.info("Pass 1 scraping finished. Draining pipeline queue to ensure all updates and sheet logs are written...")
+                pipeline_worker.drain()
 
             # Pass 1 completes. Automatically check for any Not Updated / Failed products and retry them (Pass 2 Retry)
             failed_rows = [
@@ -2031,6 +1844,13 @@ def main():
     except KeyboardInterrupt:
         logger.warning("Interrupted by user. Cleaning up session...")
     finally:
+        # Stop pipelining background worker gracefully
+        if "pipeline_worker" in locals() and pipeline_worker:
+            try:
+                pipeline_worker.stop()
+            except Exception as e:
+                logger.warning(f"Error stopping pipeline worker: {e}")
+
         # Close browser sessions gracefully
         if scraper_session:
             try:
