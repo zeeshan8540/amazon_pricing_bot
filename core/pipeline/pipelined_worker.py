@@ -126,26 +126,6 @@ class PipelinedSellerCentralWorker:
         dry_run = self.dry_run
         args = self.args
 
-        # OPTIMIZATION 1: Smart Skip for Identical Prices
-        # If target price matches current price, no quantity tiers to apply or remove, and no inventory change:
-        # Skip touching Seller Central completely!
-        is_price_identical = abs(price_to_push - current_sc_price) < 0.005
-        has_tier_mutations = bool(b2b_results) or bool(task.get("unprofitable_mega_discount_seen"))
-        needs_seller_mutation = (decision == "UPDATE") and (not is_price_identical or has_tier_mutations or seller_inventory_qty is not None)
-
-        if decision == "UPDATE" and not needs_seller_mutation:
-            logger.info(
-                "Row %s (%s): Smart Skip activated. Standard Price $%.2f and tiers already match Seller Central. Skipping Seller Central update.",
-                row_idx, asin, current_sc_price,
-            )
-            output_data["seller_central_price_after"] = current_sc_price
-            output_data["update_status"] = "NO_CHANGE"
-            output_data["decision_reason"] = (
-                f"Keep Standard Price at ${current_sc_price:.2f}; price already matches Seller Central."
-            )
-            self._write_final_row(task)
-            return
-
         if not inventory_ok:
             output_data["seller_central_price_after"] = current_sc_price
             if self.seller_product_not_found_fn(inventory_result):
@@ -161,7 +141,7 @@ class PipelinedSellerCentralWorker:
                 )
                 output_data["decision_reason"] = f"Seller Central inventory update failed: {output_data['error_message']}"
                 logger.error("Row %s Seller Central inventory update failed: %s", row_idx, output_data["error_message"])
-        elif decision in ("UPDATE", "SKIP") and needs_seller_mutation:
+        elif decision in ("UPDATE", "SKIP"):
             if not sheet_sync_ok:
                 update_res = {
                     "status": "FAILED",

@@ -90,19 +90,17 @@ class TestPipelineWorker(unittest.TestCase):
         worker.drain()
         worker.stop()
 
-        # Task 1 changed price -> updater.update_listing called
-        self.assertEqual(len(self.updater.updates), 1)
+        # Both tasks processed through Seller Central
+        self.assertEqual(len(self.updater.updates), 2)
         self.assertEqual(self.updater.updates[0][0], "B011111111")
         self.assertEqual(self.updater.updates[0][1], 24.50)
+        self.assertEqual(self.updater.updates[1][0], "B022222222")
+        self.assertEqual(self.updater.updates[1][1], 40.00)
 
         # Both tasks logged to sheets
         self.assertEqual(len(self.sheets_writer.written_rows), 2)
         # Checkpoints saved for row 2 and row 3
         self.assertEqual(self.checkpoints, [("test_run", 2), ("test_run", 3)])
-
-        # Task 2 triggered Smart Skip
-        self.assertEqual(task2["output_data"]["update_status"], "NO_CHANGE")
-        self.assertIn("already matches", task2["output_data"]["decision_reason"])
 
 
 if __name__ == "__main__":
