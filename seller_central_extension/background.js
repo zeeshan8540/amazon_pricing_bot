@@ -26,20 +26,42 @@ function validJob(job) {
   }
 }
 
-async function discardActiveTab() {
+async function safelyRecycleTab(targetUrl = "https://sellercentral.amazon.com/myinventory/inventory?ref_=xx_invmgr_favb_xx") {
   try {
     const stored = await chrome.storage.local.get("sellerCentralTabId");
-    if (stored.sellerCentralTabId) {
+    const oldTabId = stored.sellerCentralTabId || null;
+
+    // 1. Open new tab FIRST to ensure the browser window never closes
+    const newTab = await chrome.tabs.create({ url: targetUrl, active: true });
+    await chrome.storage.local.set({ sellerCentralTabId: newTab.id });
+
+    // 2. Brief pause so the new tab is registered as active in the window
+    await new Promise((resolve) => setTimeout(resolve, 500));
+
+    // 3. Only close the old tab AFTER the new tab is safely opened
+    if (oldTabId && oldTabId !== newTab.id) {
       try {
-        await chrome.tabs.remove(stored.sellerCentralTabId);
+        await chrome.tabs.remove(oldTabId);
       } catch (_) {}
-      await chrome.storage.local.remove("sellerCentralTabId");
     }
-  } catch (_) {}
-  tabOperationsCount = 0;
+
+    tabOperationsCount = 0;
+    return newTab.id;
+  } catch (err) {
+    console.warn("[SELLER_BRIDGE] Error in safelyRecycleTab:", err);
+    tabOperationsCount = 0;
+    return null;
+  }
 }
 
 async function getTab(url) {
+  // If tab operation count limit reached, recycle safely by opening new tab with url FIRST before closing old tab
+  if (tabOperationsCount >= MAX_TAB_OPERATIONS) {
+    console.log(`[SELLER_BRIDGE] Tab operation count (${tabOperationsCount}) reached. Opening new tab with target URL before closing old tab...`);
+    const recycledTabId = await safelyRecycleTab(url);
+    if (recycledTabId) return recycledTabId;
+  }
+
   const stored = await chrome.storage.local.get("sellerCentralTabId");
   if (stored.sellerCentralTabId) {
     try {
@@ -188,7 +210,7 @@ async function forceResetJobState(reason) {
   processing = false;
   currentJob = null;
   jobStartTime = 0;
-  await discardActiveTab();
+  await safelyRecycleTab();
 }
 
 async function handleNativeMessage(message) {
@@ -200,8 +222,7 @@ async function handleNativeMessage(message) {
     message.type === "RELOAD_EXTENSION" ||
     message.job?.type === "RELOAD_EXTENSION"
   ) {
-    console.log("[SELLER_BRIDGE] Received reload command. Discarding tab and reloading extension...");
-    await discardActiveTab();
+    console.log("[SELLER_BRIDGE] Received reload command. Reloading extension safely...");
     try {
       chrome.runtime.reload();
     } catch (_) {}
@@ -249,8 +270,8 @@ async function handleNativeMessage(message) {
       error_msg: errMsg,
     };
     console.warn(`[SELLER_BRIDGE] Job ${job.id} for SKU ${job.sku} failed: ${errMsg}`);
-    // Immediately discard the corrupted tab so next attempt starts completely fresh
-    await discardActiveTab();
+    // Open a fresh tab FIRST before closing the failed tab to ensure the window never closes
+    await safelyRecycleTab();
 
     // If 2 failures happen in a row, auto-reload extension to clear all leaks
     if (consecutiveFailures >= 2) {
@@ -270,12 +291,6 @@ async function handleNativeMessage(message) {
     processing = false;
     currentJob = null;
     jobStartTime = 0;
-
-    // Periodic tab recycling every MAX_TAB_OPERATIONS to keep memory clean in loop mode
-    if (tabOperationsCount >= MAX_TAB_OPERATIONS) {
-      console.log(`[SELLER_BRIDGE] Processed ${tabOperationsCount} jobs on tab. Recycling tab to prevent memory bloat...`);
-      await discardActiveTab();
-    }
   }
 }
 
