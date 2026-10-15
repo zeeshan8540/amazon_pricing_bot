@@ -961,10 +961,10 @@ def main():
         while True:
             loop_cycle += 1
             if loop_cycle > 1:
-                if seller_bridge and hasattr(seller_bridge, "reload_extension"):
+                if sc_session and hasattr(sc_session, "reload_extension"):
                     try:
                         logger.info("[Loop Mode] Requesting clean Seller Central extension reload for cycle #%d...", loop_cycle)
-                        seller_bridge.reload_extension()
+                        sc_session.reload_extension()
                     except Exception as loop_reload_err:
                         logger.warning("[Loop Mode] Failed to reload extension for cycle #%d: %s", loop_cycle, loop_reload_err)
                 logger.info(
