@@ -684,6 +684,8 @@ class BusinessPrimeScraper:
             WebDriverWait(self.driver, 12).until(
                 EC.presence_of_element_located((By.TAG_NAME, "body"))
             )
+            if self.is_continue_shopping_page():
+                self.handle_continue_shopping_if_present(reopen_url=aod_url)
             if self.check_auth_or_captcha() != "OK":
                 return False
             panel = WebDriverWait(self.driver, 12).until(
@@ -691,6 +693,12 @@ class BusinessPrimeScraper:
             )
             if panel.is_displayed():
                 logger.info("Offers side panel opened through direct AOD URL.")
+                try:
+                    WebDriverWait(self.driver, 4).until(
+                        EC.presence_of_element_located((By.CSS_SELECTOR, "#aod-pinned-offer, #aod-offer"))
+                    )
+                except Exception:
+                    pass
                 return True
         except Exception as error:
             logger.warning("Direct offers-panel URL did not open the AOD panel: %s", error)
@@ -1161,6 +1169,18 @@ class BusinessPrimeScraper:
                             break
                 except Exception:
                     continue
+
+            # When no option is available to open side panel on detail page,
+            # do not click anywhere on the page; add /ref=olp-opf-redir?aod=1&th=1
+            # after ASIN and wait for side panel to automatically open.
+            if not is_side_sheet:
+                logger.info(
+                    "No option available to open side panel on detail page for ASIN %s. "
+                    "Navigating with /ref=olp-opf-redir?aod=1&th=1 after ASIN to open side panel automatically...",
+                    asin,
+                )
+                if self.open_direct_offers_panel(asin):
+                    is_side_sheet = True
 
             # Read main page Buy Box data first
             main_data = self.extract_offer_data()

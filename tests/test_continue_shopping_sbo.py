@@ -141,5 +141,38 @@ class TestContinueShoppingSbo(unittest.TestCase):
             self.assertEqual(result["b2b_tiers"][1]["price"], 27.60)
 
 
+    def test_no_side_panel_trigger_navigates_to_direct_aod_url(self):
+        asin = "B07G1FRVN6"
+        with patch.object(self.scraper, "navigate_to_asin", return_value=True), \
+             patch.object(self.scraper, "is_continue_shopping_page", return_value=False), \
+             patch.object(self.scraper, "set_us_zip_code", return_value=True), \
+             patch.object(self.scraper, "check_auth_or_captcha", return_value="OK"), \
+             patch.object(self.scraper, "open_direct_offers_panel", return_value=True) as mock_direct_aod, \
+             patch.object(self.scraper, "extract_offer_data", return_value={"price": 22.27, "seller": "The Factory Depot"}), \
+             patch("time.sleep"):
+
+            def mock_find_element(by, value):
+                # When checking side_panel_selectors, fail (no trigger button on page)
+                if any(x in value for x in ["buyingOptions", "seeAllBuyingOffer", "olp"]):
+                    raise Exception("Not found")
+                el = MagicMock()
+                el.get_attribute.return_value = "$22.27"
+                return el
+
+            mock_offer = MagicMock()
+            mock_p = MagicMock()
+            mock_p.get_attribute.return_value = "$22.27"
+            mock_s = MagicMock()
+            mock_s.get_attribute.return_value = "The Factory Depot"
+            mock_offer.find_element.side_effect = [mock_p, mock_s]
+
+            self.mock_driver.find_element.side_effect = mock_find_element
+            self.mock_driver.find_elements.return_value = [mock_offer]
+
+            res = self.scraper.scrape_asin_details(asin, max_quantity=2)
+            mock_direct_aod.assert_called_once_with(asin)
+            self.assertEqual(res["status"], "SUCCESS")
+
+
 if __name__ == "__main__":
     unittest.main()
