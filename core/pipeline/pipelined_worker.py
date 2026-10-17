@@ -169,7 +169,7 @@ class PipelinedSellerCentralWorker:
                     qty=seller_inventory_qty if combined_seller_update else None,
                     driver=self.sc_driver,
                     tiers_to_apply=b2b_results,
-                    update_price=(decision == "UPDATE"),
+                    update_price=(decision == "UPDATE" or getattr(self.args, "buybox_discounts_only", False)),
                     unit_cost=task.get("unit_cost"),
                     weight_lbs=task.get("weight"),
                     target_roi=task.get("target_roi", 2.0),

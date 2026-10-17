@@ -1501,11 +1501,20 @@ def main():
                     undercut_price_est = round(target_scraped_price - 0.10, 2) if target_scraped_price > 0 else 0.0
 
                     can_get_buybox_flag = False
-                    if target_scraped_price > 0 and undercut_price_est >= floor_price_est:
+                    if target_scraped_price > 0 and floor_price_est > 0 and undercut_price_est >= floor_price_est:
                         ref_fee = undercut_price_est * 0.15
                         undercut_roi = ((undercut_price_est - ref_fee - landed_est) / landed_est) * 100
                         if undercut_roi >= settings.TARGET_ROI:
                             can_get_buybox_flag = True
+
+                    target_standard_price = undercut_price_est if can_get_buybox_flag else (floor_price_est if floor_price_est > 0 else price_to_push)
+                    if args.buybox_discounts_only and target_standard_price > 0:
+                        price_to_push = target_standard_price
+                        decision = "UPDATE"
+                        if can_get_buybox_flag:
+                            reason = f"BuyBox and Discounts mode: undercutting competitor (${target_scraped_price:.2f}) to ${target_standard_price:.2f} to win BuyBox"
+                        else:
+                            reason = f"BuyBox and Discounts mode: setting non-BuyBox price to exact {settings.TARGET_ROI}% ROI floor (${target_standard_price:.2f})"
 
                     push_metrics = calculate_pricing_metrics(unit_cost, price_to_push, weight)
                     output_data["computed_cost_total"] = push_metrics["computed_cost_total"]
@@ -1651,6 +1660,10 @@ def main():
                         "unit_cost": unit_cost,
                         "weight": weight,
                         "target_roi": getattr(settings, "TARGET_ROI", 2.0),
+                        "can_get_buybox": can_get_buybox_flag,
+                        "undercut_price": undercut_price_est,
+                        "floor_price": floor_price_est,
+                        "competitor_price": target_scraped_price,
                     }
                     if is_parallel_capable:
                         pipeline_worker.submit(task)

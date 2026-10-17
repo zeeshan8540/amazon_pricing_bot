@@ -1001,33 +1001,40 @@ async function runSellerCentralBridgeJob(job) {
       currentLiveRoi = (profit / landedCost) * 100;
     }
 
+    let targetStandardPrice = 0;
+    if (job.can_get_buybox && Number(job.undercut_price) > 0) {
+      targetStandardPrice = Number(job.undercut_price);
+      logLive("PLAN_BUYBOX", `Target price: Undercutting competitor to win BuyBox ($${targetStandardPrice.toFixed(2)})`);
+    } else if (Number(job.floor_price) > 0) {
+      targetStandardPrice = Number(job.floor_price);
+      logLive("PLAN_NON_BUYBOX", `Target price: Setting to exact ${targetRoi}% ROI floor ($${targetStandardPrice.toFixed(2)}) for non-BuyBox listing`);
+    } else if (floorPrice > 0) {
+      targetStandardPrice = floorPrice;
+      logLive("PLAN_NON_BUYBOX", `Target price: Setting to exact ${targetRoi}% ROI floor ($${targetStandardPrice.toFixed(2)}) for non-BuyBox listing`);
+    } else if (Number(job.price) > 0) {
+      targetStandardPrice = Number(job.price);
+      logLive("PLAN_TARGET", `Target price: $${targetStandardPrice.toFixed(2)}`);
+    }
+
     let finalStandardPrice = priceBefore;
     let shouldUpdateStandardPrice = false;
 
-    if (job.can_get_buybox && job.undercut_price > 0) {
-      // 1. Product CAN get BuyBox: apply undercut price to win the BuyBox!
-      const targetUnderPrice = Number(job.undercut_price);
-      if (Math.abs(priceBefore - targetUnderPrice) >= 0.01) {
-        finalStandardPrice = targetUnderPrice;
-        shouldUpdateStandardPrice = true;
-        logLive("SET_STANDARD_PRICE", `Undercutting competitor to get BuyBox: $${finalStandardPrice.toFixed(2)}`);
+    if (targetStandardPrice > 0 && Math.abs(priceBefore - targetStandardPrice) >= 0.01) {
+      finalStandardPrice = targetStandardPrice;
+      shouldUpdateStandardPrice = true;
+      if (job.can_get_buybox && Number(job.undercut_price) > 0) {
+        logLive("SET_STANDARD_PRICE", `Undercutting competitor to get BuyBox: $${finalStandardPrice.toFixed(2)} (was $${priceBefore.toFixed(2)})`);
+      } else {
+        logLive("SET_EXACT_ROI_PRICE", `Non-BuyBox product: Setting price from $${priceBefore.toFixed(2)} to exact ${targetRoi}% ROI floor ($${finalStandardPrice.toFixed(2)})`);
       }
     } else {
-      // 2. Product CANNOT get BuyBox (suppressed BuyBox, no competitor, or undercut price is below floor)
-      // Set price to EXACT user-assigned ROI% (floor price) to bring down excessively high prices and clear high pricing errors!
-      if (floorPrice > 0 && Math.abs(priceBefore - floorPrice) >= 0.01) {
-        finalStandardPrice = floorPrice;
-        shouldUpdateStandardPrice = true;
-        logLive("SET_EXACT_ROI_PRICE", `Non-BuyBox product: Setting price from $${priceBefore.toFixed(2)} to exact ${targetRoi}% ROI floor ($${finalStandardPrice.toFixed(2)}) to eliminate high price errors.`);
-      } else {
-        shouldUpdateStandardPrice = false;
-        finalStandardPrice = priceBefore;
-        logLive("PRESERVE_PRICE", `Non-BuyBox product: Current price $${priceBefore.toFixed(2)} already matches exact ${targetRoi}% floor price ($${floorPrice.toFixed(2)}).`);
-      }
+      finalStandardPrice = priceBefore;
+      shouldUpdateStandardPrice = false;
+      logLive("PRESERVE_PRICE", `Standard Price $${priceBefore.toFixed(2)} already matches target price $${targetStandardPrice.toFixed(2)}`);
     }
 
     if (shouldUpdateStandardPrice && job.update_price !== false) {
-      logLive("SET_STANDARD_PRICE", "Updating Standard Price: $" + finalStandardPrice.toFixed(2));
+      logLive("SET_STANDARD_PRICE", "Updating Standard Price in table: $" + finalStandardPrice.toFixed(2) + " (was $" + priceBefore.toFixed(2) + ")");
       await commitValue(standardPriceInput, finalStandardPrice.toFixed(2));
       rowEdited = true;
     }

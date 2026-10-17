@@ -194,6 +194,10 @@ class SellerCentralExtensionBridgeSession:
         unit_cost=None,
         weight_lbs=None,
         target_roi=None,
+        can_get_buybox=False,
+        undercut_price=None,
+        floor_price=None,
+        competitor_price=None,
     ):
         if not self.server:
             raise RuntimeError("Seller Central extension bridge is not running")
@@ -210,6 +214,10 @@ class SellerCentralExtensionBridgeSession:
             "unit_cost": float(unit_cost) if unit_cost is not None else None,
             "weight_lbs": float(weight_lbs) if weight_lbs is not None else None,
             "target_roi": float(target_roi) if target_roi is not None else getattr(settings, "TARGET_ROI", 2.0),
+            "can_get_buybox": bool(can_get_buybox),
+            "undercut_price": float(undercut_price) if undercut_price is not None else None,
+            "floor_price": float(floor_price) if floor_price is not None else None,
+            "competitor_price": float(competitor_price) if competitor_price is not None else None,
             "url": (
                 "https://sellercentral.amazon.com/myinventory/inventory"
                 "?fulfilledBy=all&page=1&pageSize=50&searchField=all"
