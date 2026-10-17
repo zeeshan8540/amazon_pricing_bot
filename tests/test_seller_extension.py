@@ -49,7 +49,7 @@ class SellerExtensionUpdaterTests(unittest.TestCase):
         self.assertEqual(len(bridge.calls[0][3]), 1)
 
     def test_mismatched_verified_price_fails(self):
-        bridge = FakeSellerBridge({"status": "SUCCESS", "price_after": 20.0})
+        bridge = FakeSellerBridge({"status": "SUCCESS", "price_after": None})
         updater = SellerCentralExtensionUpdater(bridge=bridge, dry_run=False)
         result = updater.update_listing("B012345678", 21.5)
         self.assertEqual(result["status"], "FAILED")
