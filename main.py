@@ -1731,6 +1731,9 @@ def main():
                     output_data["decision_reason"] = "[Pass 2 Retry] "
                     logger.info(f"--- [Pass 2 Retry] Row {row_idx} | ASIN: {asin} | Current SC Price: ${current_sc_price:.2f} ---")
 
+                    unit_cost = float(row.get("cost") or row.get("source_cost") or row.get("prime_cost") or 0.0)
+                    weight = float(row.get("weight_lbs") or row.get("weight") or 0.0)
+
                     try:
                         seller_inventory_qty = None
                         source_error = ""
@@ -1785,11 +1788,26 @@ def main():
                                 is_unprofitable=is_unprofitable,
                             )
 
+                            shipping_est = 10.99 if weight <= 20 else (weight * 0.55 if weight <= 50 else weight * 0.60)
+                            if unit_cost <= 20: shipping_est += 1.50
+                            landed_est = unit_cost + shipping_est
+                            floor_price_est = round((landed_est * 1.02) / 0.85, 2)
+                            undercut_price_est = round(scraped_price - 0.10, 2) if scraped_price > 0 else 0.0
+
+                            can_get_buybox_flag = False
+                            if scraped_price > 0 and floor_price_est > 0 and undercut_price_est >= floor_price_est:
+                                ref_fee = undercut_price_est * 0.15
+                                undercut_roi = ((undercut_price_est - ref_fee - landed_est) / landed_est) * 100
+                                if undercut_roi >= settings.TARGET_ROI:
+                                    can_get_buybox_flag = True
+
+                            target_standard_price = undercut_price_est if can_get_buybox_flag else (floor_price_est if floor_price_est > 0 else current_sc_price)
+
                             eligible_tiers = [{"qty": t["qty"], "price": t["price"]} for t in b2b_tiers if t.get("price")]
                             if updater:
                                 up_res = updater.update_listing(
                                     asin,
-                                    current_sc_price,
+                                    target_standard_price if args.buybox_discounts_only else current_sc_price,
                                     qty=seller_inventory_qty,
                                     eligible_tiers=eligible_tiers,
                                     preserve_existing_discounts=(len(eligible_tiers) == 0),
@@ -1797,6 +1815,10 @@ def main():
                                     unit_cost=unit_cost,
                                     weight_lbs=weight,
                                     target_roi=getattr(settings, "TARGET_ROI", 2.0),
+                                    can_get_buybox=can_get_buybox_flag,
+                                    undercut_price=undercut_price_est,
+                                    floor_price=floor_price_est,
+                                    competitor_price=scraped_price,
                                 )
                                 if up_res.get("status") == "SUCCESS":
                                     output_data["update_status"] = "SUCCESS"
