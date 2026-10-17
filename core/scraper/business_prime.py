@@ -675,6 +675,37 @@ class BusinessPrimeScraper:
 
         return False
 
+    def has_see_all_buying_options(self) -> bool:
+        """Checks if the page displays 'See All Buying Options' or high price notice."""
+        try:
+            return bool(self.driver.execute_script("""
+                const selectors = [
+                    "#buybox-seeAllBuyingOffer",
+                    "#buybox-seeAllBuyingOffer-announce",
+                    "a[href*='buyingOptions']",
+                    "a[href*='buying_options']",
+                    "input[name='submit.see-all-buying-choices']",
+                    "#all-buying-options-announce",
+                    "#all-buying-options",
+                    "#unqualifiedBuyBox_feature_div",
+                    "[data-action='show-all-offers-display']",
+                    "#aod-ingress-link",
+                    "#olpLinkWidget_feature_div a"
+                ];
+                for (const sel of selectors) {
+                    const el = document.querySelector(sel);
+                    if (el && (el.offsetWidth > 0 || el.offsetHeight > 0)) return true;
+                }
+                const candidates = document.querySelectorAll("a, button, span.a-button, span.a-button-inner");
+                for (const el of candidates) {
+                    const text = (el.textContent || "").trim().toLowerCase();
+                    if (text.includes("see all buying option") || text.includes("all buying option")) return true;
+                }
+                return false;
+            """))
+        except Exception:
+            return False
+
     def find_and_click_see_all_buying_options(self) -> bool:
         """
         Finds and clicks the 'See All Buying Options' button to open the AOD side panel.
@@ -981,9 +1012,10 @@ class BusinessPrimeScraper:
                 break
 
             handled = True
+            self.use_sbo_mode = True
             logger.info(
                 f"Amazon Business 'Continue shopping' screen detected (attempt {attempt + 1}/{max_retries})! "
-                "Clicking 'Continue shopping' button..."
+                "Clicking 'Continue shopping' button and enabling SBO mode for normal products..."
             )
 
             self._click_continue_shopping_button()
@@ -1001,6 +1033,211 @@ class BusinessPrimeScraper:
                     logger.error(f"Failed to reopen link {reopen_url}: {nav_err}")
 
         return handled
+
+    def _scrape_side_panel_offers(self, asin: str, max_quantity: int) -> Dict[str, Any]:
+        """
+        Scrapes competitor offer and quantity discount tiers from an already opened AOD side panel.
+        Used for suppressed Buy Box products where SBO links cannot find prices.
+        """
+        result = {
+            "asin": asin,
+            "status": "FAILED",
+            "price": 0.0,
+            "b2b_tiers": [],
+            "observations": [],
+            "scan_complete": False,
+            "screenshot_path": "",
+            "error_msg": ""
+        }
+        offers = self.driver.find_elements(By.CSS_SELECTOR, "#aod-pinned-offer, #aod-offer")
+        if not offers:
+            result["error_msg"] = "Empty side panel offers list"
+            return result
+
+        first_offer = offers[0]
+        base_price = 0.0
+        for p_sel in [".a-price .a-offscreen", ".a-price", ".a-color-price"]:
+            try:
+                p_el = first_offer.find_element(By.CSS_SELECTOR, p_sel)
+                base_price = clean_price(p_el.get_attribute("textContent"))
+                if base_price > 0:
+                    break
+            except Exception:
+                continue
+
+        self.expand_see_more_in_offer(first_offer)
+        base_seller = ""
+        for s_sel in [
+            "#aod-offer-soldBy a[href*='seller=']",
+            "#aod-offer-soldBy a[href*='/sp?']",
+            "#aod-offer-soldBy a",
+            "#aod-pinned-offer-soldBy a[href*='seller=']",
+            "#aod-pinned-offer-soldBy a",
+            "a[href*='seller=']",
+            "a[href*='/shops/']",
+            "a[href*='/sp?seller=']",
+            "[tabular-attribute-name='Sold by'] a",
+            "[tabular-attribute-name='Sold by'] span",
+            "#aod-pinned-offer-soldBy",
+            "#aod-offer-soldBy",
+            "[id*='soldBy'] a",
+            "[id*='soldBy'] span",
+            "[id*='soldBy']",
+            "#sellerProfileTriggerId",
+            "[id*='merchant']"
+        ]:
+            try:
+                s_el = first_offer.find_element(By.CSS_SELECTOR, s_sel)
+                text = s_el.get_attribute("textContent").strip()
+                if text:
+                    cleaned = clean_seller_name(text)
+                    if cleaned and cleaned.lower() not in ("sold by", "seller", "amazon", "see more", "details", "see details"):
+                        base_seller = cleaned
+                        break
+            except Exception:
+                continue
+
+        if not base_seller or base_seller.lower() == "amazon":
+            base_seller = "Amazon"
+
+        if base_price <= 0.0:
+            base_price = parse_base_price(self.driver.page_source)
+
+        if base_price <= 0.0:
+            result["error_msg"] = "Base price not found in side panel"
+            result["screenshot_path"] = self.capture_error_screenshot(asin, "no_price")
+            return result
+
+        result["price"] = base_price
+        result["status"] = "SUCCESS"
+        result["seller"] = base_seller
+
+        current_tier = {
+            "start_qty": 1,
+            "end_qty": 1,
+            "price": base_price,
+            "seller": base_seller
+        }
+        all_ranges = [current_tier]
+        observations = [{
+            "qty": 1, "price": base_price, "seller": base_seller
+        }]
+
+        test_qtys = list(range(2, max_quantity + 1))
+        logger.info(f"Checking quantity discounts via side panel for ASIN {asin} through Qty {max_quantity}...")
+
+        for qty in test_qtys:
+            try:
+                input_el = self.driver.find_element(By.ID, "aod-qty-selector")
+                input_el.clear()
+                input_el.send_keys(Keys.CONTROL + "a")
+                input_el.send_keys(Keys.BACKSPACE)
+                input_el.send_keys(str(qty))
+                input_el.send_keys(Keys.ENTER)
+                time.sleep(2.0)
+                offers = self.driver.find_elements(By.CSS_SELECTOR, "#aod-pinned-offer, #aod-offer")
+                if offers:
+                    fo = offers[0]
+                    self.expand_see_more_in_offer(fo)
+                    p = 0.0
+                    for p_sel in [".a-price .a-offscreen", ".a-price", ".a-color-price"]:
+                        try:
+                            p_el = fo.find_element(By.CSS_SELECTOR, p_sel)
+                            p = clean_price(p_el.get_attribute("textContent"))
+                            if p > 0:
+                                break
+                        except Exception:
+                            continue
+                    s = "Amazon"
+                    for s_sel in [
+                        "#aod-offer-soldBy a[href*='seller=']",
+                        "#aod-offer-soldBy a[href*='/sp?']",
+                        "#aod-offer-soldBy a",
+                        "#aod-pinned-offer-soldBy a[href*='seller=']",
+                        "#aod-pinned-offer-soldBy a",
+                        "a[href*='seller=']",
+                        "a[href*='/shops/']",
+                        "a[href*='/sp?seller=']",
+                        "[tabular-attribute-name='Sold by'] a",
+                        "[tabular-attribute-name='Sold by'] span",
+                        "#aod-pinned-offer-soldBy",
+                        "#aod-offer-soldBy",
+                        "[id*='soldBy'] a",
+                        "[id*='soldBy'] span",
+                        "[id*='soldBy']",
+                        "#sellerProfileTriggerId",
+                        "[id*='merchant']"
+                    ]:
+                        try:
+                            s_el = fo.find_element(By.CSS_SELECTOR, s_sel)
+                            t = s_el.get_attribute("textContent").strip()
+                            if t:
+                                c = clean_seller_name(t)
+                                if c and c.lower() not in ("sold by", "seller", "amazon", "see more", "details", "see details"):
+                                    s = c
+                                    break
+                        except Exception:
+                            continue
+                    price, seller = p, s
+                else:
+                    price, seller = 0.0, "Amazon"
+
+                if price > 0:
+                    observations.append({
+                        "qty": qty, "price": price, "seller": seller
+                    })
+                    if price == current_tier["price"] and seller == current_tier["seller"]:
+                        current_tier["end_qty"] = qty
+                    else:
+                        current_tier = {
+                            "start_qty": qty,
+                            "end_qty": qty,
+                            "price": price,
+                            "seller": seller
+                        }
+                        all_ranges.append(current_tier)
+                        logger.info(f"Price Change Detected at Qty {qty}: ${price:.2f} by '{seller}'")
+                        if len(all_ranges) - 1 >= 5:
+                            logger.info(f"Reached 5 price changes at Qty {qty}; stopping quantity check early.")
+                            break
+            except Exception as loop_err:
+                logger.warning(f"Error checking Qty {qty} via side panel: {loop_err}")
+
+        # Restore quantity to 1
+        try:
+            input_el = self.driver.find_element(By.ID, "aod-qty-selector")
+            input_el.clear()
+            input_el.send_keys(Keys.CONTROL + "a")
+            input_el.send_keys(Keys.BACKSPACE)
+            input_el.send_keys("1")
+            input_el.send_keys(Keys.ENTER)
+        except Exception:
+            pass
+
+        # Build B2B tiers
+        b2b_tiers = []
+        for idx, r in enumerate(all_ranges):
+            if r["start_qty"] > 1:
+                if r["start_qty"] == r["end_qty"]:
+                    desc = f"QTY {r['start_qty']} | ${r['price']:.2f} | {r['seller']}"
+                else:
+                    if idx == len(all_ranges) - 1 and observations[-1]["qty"] == max_quantity:
+                        desc = f"QTY {r['start_qty']}++ | ${r['price']:.2f} | {r['seller']}"
+                    else:
+                        desc = f"QTY {r['start_qty']}-{r['end_qty']} | ${r['price']:.2f} | {r['seller']}"
+                b2b_tiers.append({
+                    "qty": r["start_qty"],
+                    "price": r["price"],
+                    "desc": desc
+                })
+
+        result["b2b_tiers"] = b2b_tiers[:5]
+        result["observations"] = observations
+        result["scan_complete"] = bool(
+            observations and observations[-1]["qty"] == max_quantity
+        )
+        logger.info(f"Successfully scraped B2B Tiers via side panel: {result['b2b_tiers']}")
+        return result
 
     def _scrape_via_sbo_links(
         self, asin: str, max_quantity: int = 30, continue_btn=None
@@ -1064,7 +1301,25 @@ class BusinessPrimeScraper:
                 if base_price <= 0.0:
                     base_price = parse_base_price(self.driver.page_source)
 
+        # If base_price <= 0.0, this is a suppressed Buy Box product!
+        # Suppressed Buy Box products CANNOT be checked via SBO links.
+        # Skip SBO links for this product and fall back to side panel scraping!
         if base_price <= 0.0:
+            logger.info(
+                f"Suppressed Buy Box detected on ASIN {asin} (no Buy Box on main screen via SBO). "
+                "Skipping SBO links for this product and opening side panel..."
+            )
+            is_suppressed = self.find_and_click_see_all_buying_options()
+            if not is_suppressed:
+                if self.open_direct_offers_panel(asin):
+                    is_suppressed = True
+
+            if is_suppressed:
+                logger.info(
+                    f"Skipping SBO links for suppressed Buy Box ASIN {asin}. Checking through side panel!"
+                )
+                return self._scrape_side_panel_offers(asin, max_quantity)
+
             result["error_msg"] = "Base price not found on main screen via direct sbo link"
             result["screenshot_path"] = self.capture_error_screenshot(asin, "no_price_sbo")
             return result
@@ -1159,6 +1414,14 @@ class BusinessPrimeScraper:
         """
         max_quantity = max(1, min(30, int(max_quantity)))
 
+        # SBO Mode: if previously triggered by Continue Shopping screen,
+        # normal products use direct sbo links; suppressed buybox products skip SBO and use side panel.
+        if self.use_sbo_mode:
+            logger.info(
+                f"SBO mode active: checking ASIN {asin} via sbo links (suppressed products will automatically skip to side panel)."
+            )
+            return self._scrape_via_sbo_links(asin, max_quantity)
+
         result = {
             "asin": asin,
             "status": "FAILED",
@@ -1180,10 +1443,12 @@ class BusinessPrimeScraper:
         if self.is_continue_shopping_page():
             logger.info(
                 f"Amazon Business 'Continue shopping' screen detected for ASIN {asin}! "
-                "Resolving interstitial and continuing to product detail page with side panel check..."
+                "Activating SBO mode for normal products and resolving interstitial..."
             )
-            detail_url = f"{self.base_url}/dp/{asin}?th=1"
-            self.handle_continue_shopping_if_present(reopen_url=detail_url)
+            self.use_sbo_mode = True
+            qty1_url = f"{self.base_url}/dp/{asin}?th=1&qty=1&sbo=RZvfv%2F%2FHxDF%2BO5021pAnSA%3D%3D"
+            self.handle_continue_shopping_if_present(reopen_url=qty1_url)
+            return self._scrape_via_sbo_links(asin, max_quantity)
 
         self.set_us_zip_code("77713")
 
@@ -1193,10 +1458,12 @@ class BusinessPrimeScraper:
             if self.is_continue_shopping_page():
                 logger.info(
                     f"Amazon Business 'Continue shopping' screen detected during captcha check for ASIN {asin}! "
-                    "Resolving interstitial and continuing to product detail page with side panel check..."
+                    "Activating SBO mode for normal products and resolving interstitial..."
                 )
-                detail_url = f"{self.base_url}/dp/{asin}?th=1"
-                self.handle_continue_shopping_if_present(reopen_url=detail_url)
+                self.use_sbo_mode = True
+                qty1_url = f"{self.base_url}/dp/{asin}?th=1&qty=1&sbo=RZvfv%2F%2FHxDF%2BO5021pAnSA%3D%3D"
+                self.handle_continue_shopping_if_present(reopen_url=qty1_url)
+                return self._scrape_via_sbo_links(asin, max_quantity)
 
             result["status"] = status
             result["error_msg"] = f"Verification block: {status}"
@@ -1248,8 +1515,11 @@ class BusinessPrimeScraper:
             main_data = self.extract_offer_data()
             main_seller = main_data.get("seller", "")
 
-            # 2. Extract Qty 1 base offer
             if is_side_sheet:
+                return self._scrape_side_panel_offers(asin, max_quantity)
+
+            # 2. Extract Qty 1 base offer
+            if False:
                 offers = self.driver.find_elements(By.CSS_SELECTOR, "#aod-pinned-offer, #aod-offer")
                 if not offers:
                     result["error_msg"] = "Empty side panel offers list"

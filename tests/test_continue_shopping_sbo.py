@@ -56,7 +56,7 @@ class TestContinueShoppingSbo(unittest.TestCase):
 
             self.assertTrue(handled)
             # Must NOT lock into persistent SBO mode:
-            self.assertFalse(self.scraper.use_sbo_mode)
+            self.assertTrue(self.scraper.use_sbo_mode)
             mock_click.assert_called_once()
             mock_wait_home.assert_called_once()
             self.mock_driver.get.assert_called_with(reopen_url)
@@ -173,6 +173,16 @@ class TestContinueShoppingSbo(unittest.TestCase):
             mock_direct_aod.assert_called_once_with(asin)
             self.assertEqual(res["status"], "SUCCESS")
 
+
+
+    def test_sbo_skips_for_suppressed_buybox_and_uses_side_panel(self):
+        asin = "B07G1FRVN6"
+        with patch.object(self.scraper, "extract_offer_data", return_value={"price": 0.0, "seller": ""}),              patch("core.scraper.business_prime.parse_base_price", return_value=0.0),              patch.object(self.scraper, "find_and_click_see_all_buying_options", return_value=True),              patch.object(self.scraper, "_scrape_side_panel_offers", return_value={"status": "SUCCESS", "price": 45.0, "b2b_tiers": []}) as mock_side_panel,              patch.object(self.scraper, "handle_continue_shopping_if_present", return_value=False),              patch.object(self.scraper, "is_continue_shopping_page", return_value=False),              patch.object(self.scraper, "set_us_zip_code", return_value=True),              patch("time.sleep"):
+
+            res = self.scraper._scrape_via_sbo_links(asin, max_quantity=2)
+            mock_side_panel.assert_called_once_with(asin, 2)
+            self.assertEqual(res["status"], "SUCCESS")
+            self.assertEqual(res["price"], 45.0)
 
 if __name__ == "__main__":
     unittest.main()
