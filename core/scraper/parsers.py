@@ -18,6 +18,8 @@ def clean_price(price_str: str) -> float:
         return 0.0
 
 def parse_base_price(html_content: str) -> float:
+    if not isinstance(html_content, str):
+        return 0.0
     """
     Parses the main price from HTML content using regex or common selectors.
     Used as a fallback if Selenium element lookup fails.

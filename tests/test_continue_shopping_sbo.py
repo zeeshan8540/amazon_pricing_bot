@@ -148,7 +148,7 @@ class TestContinueShoppingSbo(unittest.TestCase):
              patch.object(self.scraper, "set_us_zip_code", return_value=True), \
              patch.object(self.scraper, "check_auth_or_captcha", return_value="OK"), \
              patch.object(self.scraper, "open_direct_offers_panel", return_value=True) as mock_direct_aod, \
-             patch.object(self.scraper, "extract_offer_data", return_value={"price": 22.27, "seller": "The Factory Depot"}), \
+             patch.object(self.scraper, "extract_offer_data", return_value={"price": 0.0, "seller": ""}), \
              patch("time.sleep"):
 
             def mock_find_element(by, value):

@@ -351,9 +351,118 @@ class BusinessPrimeScraper:
 
     def ensure_helpers(self):
         try:
-            self.driver.execute_script(f"({BUYBOX_QUANTITY_HELPERS})();")
+            self.driver.execute_script(
+                f"""
+                ({BUYBOX_QUANTITY_HELPERS})();
+                try {{
+                    window.open = function(url) {{
+                        if (url) window.location.href = url;
+                        return window;
+                    }};
+                    document.querySelectorAll("a[target='_blank'], a[target='_new']").forEach(a => {{
+                        a.removeAttribute('target');
+                        a.target = '_self';
+                    }});
+                }} catch (e) {{}}
+                """
+            )
         except Exception as e:
             logger.debug("Failed injecting buybox quantity helpers: %s", e)
+
+    def ensure_valid_window(self) -> bool:
+        """
+        Ensures the driver is connected to an active, valid browser window.
+        Closes any stray/extra tabs opened accidentally, and focuses on a valid tab.
+        Prevents 'no such window: target window already closed' errors.
+        """
+        if not self.driver:
+            return False
+        try:
+            handles = self.driver.window_handles
+            if not handles:
+                logger.warning("No window handles available in Chrome session. Creating fresh tab...")
+                try:
+                    self.driver.switch_to.new_window('tab')
+                    handles = self.driver.window_handles
+                except Exception as nw_err:
+                    logger.error("Failed to create new window: %s", nw_err)
+                    return False
+
+            if not handles:
+                return False
+
+            primary = handles[0]
+            if len(handles) > 1:
+                logger.info("Detected %d open tabs in Business Prime. Closing extra tabs...", len(handles))
+                for handle in handles[1:]:
+                    try:
+                        self.driver.switch_to.window(handle)
+                        self.driver.close()
+                    except Exception:
+                        pass
+
+            self.driver.switch_to.window(primary)
+            _ = self.driver.current_url
+            return True
+        except Exception as e:
+            logger.warning("Active window error (%s). Attempting window handle recovery...", e)
+            try:
+                handles = self.driver.window_handles
+                if handles:
+                    for h in handles:
+                        try:
+                            self.driver.switch_to.window(h)
+                            _ = self.driver.current_url
+                            logger.info("Successfully recovered to window handle %s.", h)
+                            return True
+                        except Exception:
+                            continue
+                try:
+                    self.driver.switch_to.new_window('tab')
+                    _ = self.driver.current_url
+                    logger.info("Opened and switched to fresh tab.")
+                    return True
+                except Exception:
+                    pass
+            except Exception as rec_err:
+                logger.error("Failed to recover window handle: %s", rec_err)
+            return False
+
+    def is_buybox_suppressed(self) -> bool:
+        """
+        Returns True if the Buy Box is suppressed (e.g. no Add to Cart button,
+        only 'See All Buying Options' is displayed).
+        """
+        try:
+            add_to_cart = self.driver.find_elements(
+                By.CSS_SELECTOR, "#add-to-cart-button, input[name=\'submit.add-to-cart\'], #buy-now-button"
+            )
+            if any(btn.is_displayed() for btn in add_to_cart):
+                return False
+
+            suppressed_indicators = [
+                "#buybox-seeAllBuyingOffer",
+                "#buybox-seeAllBuyingOffer-announce",
+                "#all-buying-options-announce",
+                "#all-buying-options",
+                "input[name=\'submit.see-all-buying-choices\']",
+                "#unqualifiedBuyBox_feature_div",
+            ]
+            for sel in suppressed_indicators:
+                elems = self.driver.find_elements(By.CSS_SELECTOR, sel)
+                if any(el.is_displayed() for el in elems):
+                    return True
+
+            buybox_areas = self.driver.find_elements(
+                By.CSS_SELECTOR, "#desktop_buybox, #buybox, #unqualifiedBuyBox_feature_div"
+            )
+            for area in buybox_areas:
+                text = (area.text or "").lower()
+                if "see all buying option" in text or "all buying option" in text or "buying choices" in text:
+                    return True
+        except Exception:
+            pass
+        return False
 
     def navigate_to_asin(self, asin: str, link: str = "") -> bool:
         """Navigate to the Amazon detail page without adding currency parameters."""
@@ -371,6 +480,7 @@ class BusinessPrimeScraper:
             return False
         
         logger.info(f"Navigating to detail URL: {url}")
+        self.ensure_valid_window()
         try:
             self.driver.get(url)
             WebDriverWait(self.driver, 15).until(
@@ -379,7 +489,17 @@ class BusinessPrimeScraper:
             self.ensure_helpers()
             return True
         except Exception as e:
-            logger.error(f"Failed to navigate to {url}: {e}")
+            logger.warning(f"Navigation to {url} failed ({e}). Attempting window recovery and retry...")
+            try:
+                if self.ensure_valid_window():
+                    self.driver.get(url)
+                    WebDriverWait(self.driver, 15).until(
+                        EC.presence_of_element_located((By.TAG_NAME, "body"))
+                    )
+                    self.ensure_helpers()
+                    return True
+            except Exception as retry_err:
+                logger.error(f"Navigation retry failed for {url}: {retry_err}")
             return False
 
     def set_us_zip_code(self, zip_code: str = "77713") -> bool:
@@ -488,8 +608,10 @@ class BusinessPrimeScraper:
                     for el in offer_element.find_elements(By.CSS_SELECTOR, sel):
                         txt = (el.text or el.get_attribute("textContent") or "").strip().lower()
                         if "see more" in txt or "show more" in txt:
-                            self.driver.execute_script("arguments[0].scrollIntoView({block: 'nearest'});", el)
-                            self.driver.execute_script("arguments[0].click();", el)
+                            self.driver.execute_script(
+                                "if (arguments[0].tagName === 'A') { arguments[0].removeAttribute('target'); arguments[0].target = '_self'; } arguments[0].scrollIntoView({block: 'nearest'}); arguments[0].click();",
+                                el
+                            )
                             time.sleep(0.4)
                             return True
                 except Exception:
@@ -509,6 +631,10 @@ class BusinessPrimeScraper:
                   const text = (node.textContent || '').trim().toLowerCase();
                   if (text === 'see more' || text === 'v see more' || text.startsWith('see more')) {
                     const target = node.closest('a, button, [data-action], span') || node;
+                    if (target.tagName === 'A') {
+                        target.removeAttribute('target');
+                        target.target = '_self';
+                    }
                     target.click();
                     return true;
                   }
@@ -718,28 +844,28 @@ class BusinessPrimeScraper:
                 const selectors = [
                     "#buybox-seeAllBuyingOffer",
                     "#buybox-seeAllBuyingOffer-announce",
-                    "a[href*='buyingOptions']",
-                    "a[href*='buying_options']",
-                    "input[name='submit.see-all-buying-choices']",
                     "#all-buying-options-announce",
                     "#all-buying-options",
+                    "input[name='submit.see-all-buying-choices']",
                     "#unqualifiedBuyBox_feature_div a",
                     "#unqualifiedBuyBox_feature_div button",
                     "[data-action='show-all-offers-display']",
-                    "#aod-ingress-link",
-                    "#olpLinkWidget_feature_div a",
-                    "a[href*='olp']"
+                    "#aod-ingress-link"
                 ];
                 for (const sel of selectors) {
                     const el = document.querySelector(sel);
                     if (el && (el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0)) {
+                        if (el.tagName === 'A') {
+                            el.removeAttribute('target');
+                            el.target = '_self';
+                        }
                         el.scrollIntoView({block: 'center'});
                         el.click();
                         return true;
                     }
                 }
                 const candidates = document.querySelectorAll(
-                    "a, button, input[type='button'], input[type='submit'], span.a-button, span.a-button-inner"
+                    "#unqualifiedBuyBox_feature_div a, #unqualifiedBuyBox_feature_div button, #desktop_buybox button, #desktop_buybox a, #buybox button, #buybox a"
                 );
                 for (const el of candidates) {
                     const text = (el.textContent || el.value || "").trim().toLowerCase();
@@ -748,6 +874,10 @@ class BusinessPrimeScraper:
                         text.includes("all buying option") ||
                         text.includes("buying choices")
                     ) {
+                        if (el.tagName === 'A') {
+                            el.removeAttribute('target');
+                            el.target = '_self';
+                        }
                         el.scrollIntoView({block: 'center'});
                         el.click();
                         return true;
@@ -780,6 +910,7 @@ class BusinessPrimeScraper:
 
     def open_direct_offers_panel(self, asin: str) -> bool:
         """Open Amazon's AOD side panel when the detail page has no offer link."""
+        self.ensure_valid_window()
         aod_url = f"{self.base_url}/dp/{asin}/ref=olp-opf-redir?aod=1&th=1"
         logger.info("Opening the direct offers-panel URL: %s", aod_url)
         try:
@@ -918,6 +1049,10 @@ class BusinessPrimeScraper:
                                 (form ? form.querySelector('input[type="submit"], button, .a-button-input') : null) ||
                                 el;
                     try {
+                        if (btn.tagName === 'A') {
+                            btn.removeAttribute('target');
+                            btn.target = '_self';
+                        }
                         btn.click();
                         return "clicked_text_match";
                     } catch (e) {}
@@ -1039,6 +1174,7 @@ class BusinessPrimeScraper:
         Scrapes competitor offer and quantity discount tiers from an already opened AOD side panel.
         Used for suppressed Buy Box products where SBO links cannot find prices.
         """
+        self.ensure_valid_window()
         result = {
             "asin": asin,
             "status": "FAILED",
@@ -1248,6 +1384,7 @@ class BusinessPrimeScraper:
         Price and seller are read directly from the main screen buybox without opening the side panel.
         Handles interstitial 'Continue shopping' screens whenever they appear.
         """
+        self.ensure_valid_window()
         self.use_sbo_mode = True
         result = {
             "asin": asin,
@@ -1345,6 +1482,7 @@ class BusinessPrimeScraper:
 
         for qty in test_qtys:
             try:
+                self.ensure_valid_window()
                 qty_url = f"{self.base_url}/dp/{asin}?th=1&qty={qty}&sbo=RZvfv%2F%2FHxDF%2BO5021pAnSA%3D%3D"
                 self.driver.get(qty_url)
                 time.sleep(1.8)
@@ -1414,6 +1552,9 @@ class BusinessPrimeScraper:
         """
         max_quantity = max(1, min(30, int(max_quantity)))
 
+        # Ensure valid window before starting scrape
+        self.ensure_valid_window()
+
         # SBO Mode: if previously triggered by Continue Shopping screen,
         # normal products use direct sbo links; suppressed buybox products skip SBO and use side panel.
         if self.use_sbo_mode:
@@ -1471,52 +1612,27 @@ class BusinessPrimeScraper:
             return result
 
         try:
-            # 1. Check if 'See All Buying Options' button is present (e.g. High Price / Suppressed BuyBox) and click it
-            is_side_sheet = self.find_and_click_see_all_buying_options()
-
-            # 2. If not opened, check remaining standard side panel selectors
-            if not is_side_sheet:
-                side_panel_selectors = [
-                    "a[href*='buyingOptions']",
-                    "#buybox-seeAllBuyingOffer",
-                    "#buybox-seeAllBuyingOffer-announce",
-                    "#olpLinkWidget_feature_div a",
-                    "a[href*='olp']",
-                ]
-                for sel in side_panel_selectors:
-                    try:
-                        el = self.driver.find_element(By.CSS_SELECTOR, sel)
-                        if el.is_displayed():
-                            logger.info(f"Opening offers side panel via: {sel}")
-                            self.driver.execute_script("arguments[0].scrollIntoView(true);", el)
-                            time.sleep(0.5)
-                            el.click()
-                            time.sleep(2.5)
-                            side_panel = self.driver.find_element(By.ID, "aod-offer-list")
-                            if side_panel.is_displayed():
-                                is_side_sheet = True
-                                break
-                    except Exception:
-                        continue
-
-            # When no option is available to open side panel on detail page,
-            # do not click anywhere on the page; add /ref=olp-opf-redir?aod=1&th=1
-            # after ASIN and wait for side panel to automatically open.
-            if not is_side_sheet:
-                logger.info(
-                    "No option available to open side panel on detail page for ASIN %s. "
-                    "Navigating with /ref=olp-opf-redir?aod=1&th=1 after ASIN to open side panel automatically...",
-                    asin,
-                )
-                if self.open_direct_offers_panel(asin):
-                    is_side_sheet = True
-
             # Read main page Buy Box data first
             main_data = self.extract_offer_data()
-            main_seller = main_data.get("seller", "")
+            main_price = main_data.get("price", 0.0)
+            if main_price <= 0.0:
+                main_price = parse_base_price(self.driver.page_source)
+
+            # Suppressed BuyBox check: ONLY if main_price <= 0 or BuyBox is suppressed
+            is_side_sheet = False
+            if main_price <= 0.0 or self.is_buybox_suppressed():
+                logger.info("Suppressed Buy Box detected on ASIN %s. Checking 'See All Buying Options'...", asin)
+                is_side_sheet = self.find_and_click_see_all_buying_options()
+                if not is_side_sheet:
+                    logger.info("Navigating with /ref=olp-opf-redir?aod=1&th=1 to open side panel for suppressed ASIN %s...", asin)
+                    if self.open_direct_offers_panel(asin):
+                        is_side_sheet = True
 
             if is_side_sheet:
                 return self._scrape_side_panel_offers(asin, max_quantity)
+
+            # Normal product with Buy Box: proceed directly with main page offer data!
+            main_seller = main_data.get("seller", "")
 
             # 2. Extract Qty 1 base offer
             if False:
@@ -1738,6 +1854,7 @@ class BusinessPrimeScraper:
     def capture_error_screenshot(self, asin: str, error_type: str) -> str:
         """Captures a screenshot of the browser on failure and saves it to logs/errors."""
         try:
+            self.ensure_valid_window()
             os.makedirs("logs/errors", exist_ok=True)
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
             filename = f"logs/errors/{asin}_{error_type}_{ts}.png"
