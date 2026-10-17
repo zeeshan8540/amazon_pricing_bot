@@ -1493,6 +1493,20 @@ def main():
                         target_scraped_price, current_sc_price, unit_cost, weight, own_seller=own_seller_win
                     )
 
+                    # Determine if we can realistically get BuyBox
+                    shipping_est = 10.99 if weight <= 20 else (weight * 0.55 if weight <= 50 else weight * 0.60)
+                    if unit_cost <= 20: shipping_est += 1.50
+                    landed_est = unit_cost + shipping_est
+                    floor_price_est = round((landed_est * 1.02) / 0.85, 2)
+                    undercut_price_est = round(target_scraped_price - 0.10, 2) if target_scraped_price > 0 else 0.0
+
+                    can_get_buybox_flag = False
+                    if target_scraped_price > 0 and undercut_price_est >= floor_price_est:
+                        ref_fee = undercut_price_est * 0.15
+                        undercut_roi = ((undercut_price_est - ref_fee - landed_est) / landed_est) * 100
+                        if undercut_roi >= settings.TARGET_ROI:
+                            can_get_buybox_flag = True
+
                     push_metrics = calculate_pricing_metrics(unit_cost, price_to_push, weight)
                     output_data["computed_cost_total"] = push_metrics["computed_cost_total"]
                     output_data["computed_margin_pct"] = push_metrics["computed_margin_pct"] / 100.0

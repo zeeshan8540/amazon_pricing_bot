@@ -173,6 +173,10 @@ class PipelinedSellerCentralWorker:
                     unit_cost=task.get("unit_cost"),
                     weight_lbs=task.get("weight"),
                     target_roi=task.get("target_roi", 2.0),
+                    can_get_buybox=task.get("can_get_buybox", False),
+                    undercut_price=task.get("undercut_price"),
+                    floor_price=task.get("floor_price"),
+                    competitor_price=task.get("competitor_price"),
                 )
 
             if combined_seller_update:

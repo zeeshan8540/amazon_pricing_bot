@@ -39,6 +39,10 @@ class SellerCentralExtensionUpdater:
         unit_cost=None,
         weight_lbs=None,
         target_roi=None,
+        can_get_buybox=False,
+        undercut_price=None,
+        floor_price=None,
+        competitor_price=None,
     ):
         del driver
         sku = str(sku).strip().upper()
@@ -153,6 +157,10 @@ class SellerCentralExtensionUpdater:
                     unit_cost=unit_cost,
                     weight_lbs=weight_lbs,
                     target_roi=target_roi,
+                    can_get_buybox=can_get_buybox,
+                    undercut_price=undercut_price,
+                    floor_price=floor_price,
+                    competitor_price=competitor_price,
                 )
                 status = str(raw.get("status") or "FAILED")
                 error_msg = str(raw.get("error_msg") or "")

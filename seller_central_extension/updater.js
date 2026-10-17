@@ -975,10 +975,63 @@ async function runSellerCentralBridgeJob(job) {
     }
     const priceBefore = parsePrice(standardPriceInput);
 
-    const targetStandardPrice = Number(job.price);
-    if (job.update_price !== false && (priceBefore < targetStandardPrice - 0.005 || Math.abs(priceBefore - targetStandardPrice) >= 0.01)) {
-      logLive("SET_STANDARD_PRICE", "Updating Standard Price: $" + targetStandardPrice.toFixed(2));
-      await commitValue(standardPriceInput, targetStandardPrice.toFixed(2));
+    // Compute actual ROI% of the live price already in Seller Central
+    const cost = Number(job.unit_cost || 0);
+    const weight = Number(job.weight_lbs || 0);
+    const targetRoi = Number(job.target_roi || 2.0);
+
+    let shippingCost = 0;
+    if (weight <= 20) {
+      shippingCost = 10.99;
+    } else if (weight <= 50) {
+      shippingCost = weight * 0.55;
+    } else {
+      shippingCost = weight * 0.60;
+    }
+    if (cost <= 20) shippingCost += 1.50;
+
+    const landedCost = cost + shippingCost;
+    const computedFloorPrice = landedCost > 0 ? Number(((landedCost * (1 + targetRoi / 100)) / 0.85).toFixed(2)) : 0;
+    const floorPrice = Number(job.floor_price || computedFloorPrice);
+
+    let currentLiveRoi = null;
+    if (landedCost > 0 && priceBefore > 0) {
+      const referralFee = priceBefore * 0.15;
+      const profit = priceBefore - referralFee - landedCost;
+      currentLiveRoi = (profit / landedCost) * 100;
+    }
+
+    let finalStandardPrice = priceBefore;
+    let shouldUpdateStandardPrice = false;
+
+    if (job.can_get_buybox && job.undercut_price > 0) {
+      // 1. Product CAN get BuyBox: apply undercut price to win the BuyBox!
+      const targetUnderPrice = Number(job.undercut_price);
+      if (Math.abs(priceBefore - targetUnderPrice) >= 0.01) {
+        finalStandardPrice = targetUnderPrice;
+        shouldUpdateStandardPrice = true;
+        logLive("SET_STANDARD_PRICE", `Undercutting competitor to get BuyBox: $${finalStandardPrice.toFixed(2)}`);
+      }
+    } else {
+      // 2. Product CANNOT get BuyBox (suppressed BuyBox, no competitor, or undercut price is below 2% floor)
+      if (currentLiveRoi !== null && currentLiveRoi >= targetRoi) {
+        // Live price already in Seller Central yields >= 2% ROI: DO NOT TOUCH IT!
+        shouldUpdateStandardPrice = false;
+        finalStandardPrice = priceBefore;
+        logLive("PRESERVE_PRICE", `Cannot get BuyBox and current Seller Central price $${priceBefore.toFixed(2)} already yields ${currentLiveRoi.toFixed(2)}% ROI (>= ${targetRoi}%). Leaving price untouched!`);
+      } else {
+        // Live price in Seller Central is below 2% ROI (unprofitable): update to 2% floor price
+        if (floorPrice > 0 && Math.abs(priceBefore - floorPrice) >= 0.01) {
+          finalStandardPrice = floorPrice;
+          shouldUpdateStandardPrice = true;
+          logLive("SET_FLOOR_PRICE", `Current price $${priceBefore.toFixed(2)} has low ROI (${currentLiveRoi !== null ? currentLiveRoi.toFixed(2) : 'N/A'}% < ${targetRoi}%). Updating to 2% floor price: $${finalStandardPrice.toFixed(2)}`);
+        }
+      }
+    }
+
+    if (shouldUpdateStandardPrice && job.update_price !== false) {
+      logLive("SET_STANDARD_PRICE", "Updating Standard Price: $" + finalStandardPrice.toFixed(2));
+      await commitValue(standardPriceInput, finalStandardPrice.toFixed(2));
       rowEdited = true;
     }
 
@@ -1037,7 +1090,7 @@ async function runSellerCentralBridgeJob(job) {
     const requestedTiers = [];
     if (Array.isArray(job.tiers) && job.tiers.length > 0) {
       let previousQty = 1;
-      let previousPrice = Number(job.price);
+      let previousPrice = Number(finalStandardPrice || job.price);
       const sortedTiers = [...job.tiers].sort((a, b) => Number(a?.qty || 0) - Number(b?.qty || 0));
       for (const tier of sortedTiers) {
         const qty = Number(tier?.qty);
@@ -1278,7 +1331,7 @@ async function runSellerCentralBridgeJob(job) {
     return {
       status: "SUCCESS",
       price_before: priceBefore,
-      price_after: Number(job.price),
+      price_after: Number(finalStandardPrice),
       qty_after: job?.qty ?? null,
       discounts_applied: requestedTiers.length,
       error_msg: "",
