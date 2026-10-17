@@ -675,6 +675,78 @@ class BusinessPrimeScraper:
 
         return False
 
+    def find_and_click_see_all_buying_options(self) -> bool:
+        """
+        Finds and clicks the 'See All Buying Options' button to open the AOD side panel.
+        Supports products where Buy Box is suppressed (e.g. 'High price' warning).
+        """
+        logger.info("Checking for 'See All Buying Options' button...")
+        try:
+            clicked = self.driver.execute_script(
+                """
+                const selectors = [
+                    "#buybox-seeAllBuyingOffer",
+                    "#buybox-seeAllBuyingOffer-announce",
+                    "a[href*='buyingOptions']",
+                    "a[href*='buying_options']",
+                    "input[name='submit.see-all-buying-choices']",
+                    "#all-buying-options-announce",
+                    "#all-buying-options",
+                    "#unqualifiedBuyBox_feature_div a",
+                    "#unqualifiedBuyBox_feature_div button",
+                    "[data-action='show-all-offers-display']",
+                    "#aod-ingress-link",
+                    "#olpLinkWidget_feature_div a",
+                    "a[href*='olp']"
+                ];
+                for (const sel of selectors) {
+                    const el = document.querySelector(sel);
+                    if (el && (el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0)) {
+                        el.scrollIntoView({block: 'center'});
+                        el.click();
+                        return true;
+                    }
+                }
+                const candidates = document.querySelectorAll(
+                    "a, button, input[type='button'], input[type='submit'], span.a-button, span.a-button-inner"
+                );
+                for (const el of candidates) {
+                    const text = (el.textContent || el.value || "").trim().toLowerCase();
+                    if (
+                        text.includes("see all buying option") ||
+                        text.includes("all buying option") ||
+                        text.includes("buying choices")
+                    ) {
+                        el.scrollIntoView({block: 'center'});
+                        el.click();
+                        return true;
+                    }
+                }
+                return false;
+                """
+            )
+            if clicked:
+                logger.info("Clicked 'See All Buying Options' button. Waiting for side panel...")
+                time.sleep(2.0)
+                try:
+                    side_panel = WebDriverWait(self.driver, 6).until(
+                        EC.visibility_of_element_located((By.ID, "aod-offer-list"))
+                    )
+                    if side_panel.is_displayed():
+                        logger.info("Side panel successfully opened via 'See All Buying Options'.")
+                        try:
+                            WebDriverWait(self.driver, 4).until(
+                                EC.presence_of_element_located((By.CSS_SELECTOR, "#aod-pinned-offer, #aod-offer"))
+                            )
+                        except Exception:
+                            pass
+                        return True
+                except Exception:
+                    pass
+        except Exception as exc:
+            logger.debug("Error attempting to click 'See All Buying Options': %s", exc)
+        return False
+
     def open_direct_offers_panel(self, asin: str) -> bool:
         """Open Amazon's AOD side panel when the detail page has no offer link."""
         aod_url = f"{self.base_url}/dp/{asin}/ref=olp-opf-redir?aod=1&th=1"
@@ -909,10 +981,9 @@ class BusinessPrimeScraper:
                 break
 
             handled = True
-            self.use_sbo_mode = True
             logger.info(
                 f"Amazon Business 'Continue shopping' screen detected (attempt {attempt + 1}/{max_retries})! "
-                "Clicking 'Continue shopping' button and enabling persistent SBO mode..."
+                "Clicking 'Continue shopping' button..."
             )
 
             self._click_continue_shopping_button()
@@ -1088,14 +1159,6 @@ class BusinessPrimeScraper:
         """
         max_quantity = max(1, min(30, int(max_quantity)))
 
-        # Persistent SBO Mode: if previously triggered by Continue Shopping screen,
-        # all onward products MUST use direct sbo links until bot is restarted!
-        if self.use_sbo_mode:
-            logger.info(
-                f"Persistent SBO mode active: checking ASIN {asin} exclusively via sbo links without side panel."
-            )
-            return self._scrape_via_sbo_links(asin, max_quantity)
-
         result = {
             "asin": asin,
             "status": "FAILED",
@@ -1117,12 +1180,10 @@ class BusinessPrimeScraper:
         if self.is_continue_shopping_page():
             logger.info(
                 f"Amazon Business 'Continue shopping' screen detected for ASIN {asin}! "
-                "Activating persistent SBO mode for this product and all onward products..."
+                "Resolving interstitial and continuing to product detail page with side panel check..."
             )
-            self.use_sbo_mode = True
-            qty1_url = f"{self.base_url}/dp/{asin}?th=1&qty=1&sbo=RZvfv%2F%2FHxDF%2BO5021pAnSA%3D%3D"
-            self.handle_continue_shopping_if_present(reopen_url=qty1_url)
-            return self._scrape_via_sbo_links(asin, max_quantity)
+            detail_url = f"{self.base_url}/dp/{asin}?th=1"
+            self.handle_continue_shopping_if_present(reopen_url=detail_url)
 
         self.set_us_zip_code("77713")
 
@@ -1132,12 +1193,10 @@ class BusinessPrimeScraper:
             if self.is_continue_shopping_page():
                 logger.info(
                     f"Amazon Business 'Continue shopping' screen detected during captcha check for ASIN {asin}! "
-                    "Activating persistent SBO mode for this product and all onward products..."
+                    "Resolving interstitial and continuing to product detail page with side panel check..."
                 )
-                self.use_sbo_mode = True
-                qty1_url = f"{self.base_url}/dp/{asin}?th=1&qty=1&sbo=RZvfv%2F%2FHxDF%2BO5021pAnSA%3D%3D"
-                self.handle_continue_shopping_if_present(reopen_url=qty1_url)
-                return self._scrape_via_sbo_links(asin, max_quantity)
+                detail_url = f"{self.base_url}/dp/{asin}?th=1"
+                self.handle_continue_shopping_if_present(reopen_url=detail_url)
 
             result["status"] = status
             result["error_msg"] = f"Verification block: {status}"
@@ -1145,30 +1204,33 @@ class BusinessPrimeScraper:
             return result
 
         try:
-            # 1. Check if side panel (AOD) is present or needed
-            side_panel_selectors = [
-                "a[href*='buyingOptions']",
-                "#buybox-seeAllBuyingOffer",
-                "#buybox-seeAllBuyingOffer-announce",
-                "#olpLinkWidget_feature_div a",
-                "a[href*='olp']",
-            ]
-            is_side_sheet = False
-            for sel in side_panel_selectors:
-                try:
-                    el = self.driver.find_element(By.CSS_SELECTOR, sel)
-                    if el.is_displayed():
-                        logger.info(f"Opening offers side panel via: {sel}")
-                        self.driver.execute_script("arguments[0].scrollIntoView(true);", el)
-                        time.sleep(0.5)
-                        el.click()
-                        time.sleep(2.5)
-                        side_panel = self.driver.find_element(By.ID, "aod-offer-list")
-                        if side_panel.is_displayed():
-                            is_side_sheet = True
-                            break
-                except Exception:
-                    continue
+            # 1. Check if 'See All Buying Options' button is present (e.g. High Price / Suppressed BuyBox) and click it
+            is_side_sheet = self.find_and_click_see_all_buying_options()
+
+            # 2. If not opened, check remaining standard side panel selectors
+            if not is_side_sheet:
+                side_panel_selectors = [
+                    "a[href*='buyingOptions']",
+                    "#buybox-seeAllBuyingOffer",
+                    "#buybox-seeAllBuyingOffer-announce",
+                    "#olpLinkWidget_feature_div a",
+                    "a[href*='olp']",
+                ]
+                for sel in side_panel_selectors:
+                    try:
+                        el = self.driver.find_element(By.CSS_SELECTOR, sel)
+                        if el.is_displayed():
+                            logger.info(f"Opening offers side panel via: {sel}")
+                            self.driver.execute_script("arguments[0].scrollIntoView(true);", el)
+                            time.sleep(0.5)
+                            el.click()
+                            time.sleep(2.5)
+                            side_panel = self.driver.find_element(By.ID, "aod-offer-list")
+                            if side_panel.is_displayed():
+                                is_side_sheet = True
+                                break
+                    except Exception:
+                        continue
 
             # When no option is available to open side panel on detail page,
             # do not click anywhere on the page; add /ref=olp-opf-redir?aod=1&th=1

@@ -51,41 +51,41 @@ class TestContinueShoppingSbo(unittest.TestCase):
              patch.object(self.scraper, "_wait_for_home_redirect", return_value=True) as mock_wait_home, \
              patch("time.sleep"):
 
-            reopen_url = "https://www.amazon.com/dp/B0030C2DZK?th=1&qty=1&sbo=RZvfv%2F%2FHxDF%2BO5021pAnSA%3D%3D"
+            reopen_url = "https://www.amazon.com/dp/B0030C2DZK?th=1"
             handled = self.scraper.handle_continue_shopping_if_present(reopen_url=reopen_url)
 
             self.assertTrue(handled)
-            self.assertTrue(self.scraper.use_sbo_mode)
+            # Must NOT lock into persistent SBO mode:
+            self.assertFalse(self.scraper.use_sbo_mode)
             mock_click.assert_called_once()
             mock_wait_home.assert_called_once()
             self.mock_driver.get.assert_called_with(reopen_url)
 
-    def test_scrape_asin_details_activates_persistent_sbo_mode(self):
+    def test_see_all_buying_options_button_opens_side_panel(self):
         asin = "B0030C2DZK"
-        # Product 1 triggers the interstitial screen
         with patch.object(self.scraper, "navigate_to_asin", return_value=True), \
-             patch.object(self.scraper, "is_continue_shopping_page", side_effect=[True, False]), \
-             patch.object(self.scraper, "handle_continue_shopping_if_present", return_value=True) as mock_handle, \
-             patch.object(self.scraper, "_scrape_via_sbo_links", return_value={"status": "SUCCESS", "price": 19.99, "b2b_tiers": []}) as mock_sbo, \
+             patch.object(self.scraper, "is_continue_shopping_page", return_value=False), \
+             patch.object(self.scraper, "set_us_zip_code", return_value=True), \
+             patch.object(self.scraper, "check_auth_or_captcha", return_value="OK"), \
+             patch.object(self.scraper, "find_and_click_see_all_buying_options", return_value=True) as mock_see_all, \
+             patch.object(self.scraper, "extract_offer_data", return_value={"price": 0.0, "seller": ""}), \
              patch("time.sleep"):
 
-            self.assertFalse(self.scraper.use_sbo_mode)
-            res1 = self.scraper.scrape_asin_details(asin)
-            self.assertEqual(res1["status"], "SUCCESS")
-            # Persistent mode is now set to True!
-            self.assertTrue(self.scraper.use_sbo_mode)
-            mock_handle.assert_called_once()
-            mock_sbo.assert_called_once_with(asin, 30)
+            mock_offer = MagicMock()
+            mock_p = MagicMock()
+            mock_p.get_attribute.return_value = "$34.50"
+            mock_s = MagicMock()
+            mock_s.get_attribute.return_value = "Top Quality Seller"
+            mock_offer.find_element.side_effect = [mock_p, mock_s]
 
-        # Product 2 is processed: must bypass normal navigation and directly call _scrape_via_sbo_links!
-        asin2 = "B01N1ZHCGE"
-        with patch.object(self.scraper, "navigate_to_asin") as mock_nav2, \
-             patch.object(self.scraper, "_scrape_via_sbo_links", return_value={"status": "SUCCESS", "price": 47.82, "b2b_tiers": []}) as mock_sbo2:
+            self.mock_driver.find_elements.return_value = [mock_offer]
+            self.mock_driver.find_element.return_value = MagicMock()
 
-            res2 = self.scraper.scrape_asin_details(asin2)
-            self.assertEqual(res2["status"], "SUCCESS")
-            mock_nav2.assert_not_called()  # Did NOT navigate normally!
-            mock_sbo2.assert_called_once_with(asin2, 30)
+            res = self.scraper.scrape_asin_details(asin, max_quantity=2)
+
+            self.assertEqual(res["status"], "SUCCESS")
+            self.assertEqual(res["price"], 34.50)
+            mock_see_all.assert_called_once()
 
     def test_scrape_via_sbo_links(self):
         asin = "B002NH01C0"
