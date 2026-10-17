@@ -104,14 +104,14 @@ def evaluate_pricing_decision(
             return "UPDATE", f"Target price ${undercut_price:.2f} undercuts competitor (${scraped_competitor_price:.2f}) to get BuyBox with {undercut_roi:.2f}% ROI", undercut_price
 
         # Competitor exists but undercut price is below 2.0% ROI floor: WE CANNOT GET BUYBOX!
-        # Check if our already set price is negative (< 2.0% ROI):
-        if current_roi < target_roi or current_price < floor_price:
-            target_price = floor_price
-            return "UPDATE", f"Cannot get BuyBox and already set price ${current_price:.2f} is negative (ROI {current_roi:.2f}% < 2.0%); updating to exactly 2.0% ROI floor price ${floor_price:.2f}", floor_price
-        return "SKIP", f"Cannot get BuyBox (competitor ${scraped_competitor_price:.2f} is below 2% floor); keeping current profitable price ${current_price:.2f} (ROI {current_roi:.2f}%)", current_price
-
-    # 6. If no competitor price exists:
-    if current_roi < target_roi or current_price < floor_price:
+        # Set price to exact user-assigned ROI% (floor price) to eliminate high pricing errors:
         target_price = floor_price
-        return "UPDATE", f"No competitor and already set price ${current_price:.2f} is negative (ROI {current_roi:.2f}% < 2.0%); updating to exactly 2.0% ROI floor price ${floor_price:.2f}", floor_price
-    return "SKIP", f"No competitor; keeping current profitable price ${current_price:.2f} (ROI {current_roi:.2f}%)", current_price
+        if abs(current_price - floor_price) < 0.01:
+            return "SKIP", f"Cannot get BuyBox; current price already matches exact {target_roi}% ROI floor price ${floor_price:.2f}", current_price
+        return "UPDATE", f"Cannot get BuyBox; setting price to exact {target_roi}% ROI floor price ${floor_price:.2f} to prevent high pricing error", floor_price
+
+    # 6. If no competitor price exists / Suppressed BuyBox:
+    target_price = floor_price
+    if abs(current_price - floor_price) < 0.01:
+        return "SKIP", f"Non-BuyBox: Current price already matches exact {target_roi}% ROI floor price ${floor_price:.2f}", current_price
+    return "UPDATE", f"Non-BuyBox: Setting price to exact {target_roi}% ROI floor price ${floor_price:.2f} to prevent high pricing error", floor_price

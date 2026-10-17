@@ -1013,19 +1013,16 @@ async function runSellerCentralBridgeJob(job) {
         logLive("SET_STANDARD_PRICE", `Undercutting competitor to get BuyBox: $${finalStandardPrice.toFixed(2)}`);
       }
     } else {
-      // 2. Product CANNOT get BuyBox (suppressed BuyBox, no competitor, or undercut price is below 2% floor)
-      if (currentLiveRoi !== null && currentLiveRoi >= targetRoi) {
-        // Live price already in Seller Central yields >= 2% ROI: DO NOT TOUCH IT!
+      // 2. Product CANNOT get BuyBox (suppressed BuyBox, no competitor, or undercut price is below floor)
+      // Set price to EXACT user-assigned ROI% (floor price) to bring down excessively high prices and clear high pricing errors!
+      if (floorPrice > 0 && Math.abs(priceBefore - floorPrice) >= 0.01) {
+        finalStandardPrice = floorPrice;
+        shouldUpdateStandardPrice = true;
+        logLive("SET_EXACT_ROI_PRICE", `Non-BuyBox product: Setting price from $${priceBefore.toFixed(2)} to exact ${targetRoi}% ROI floor ($${finalStandardPrice.toFixed(2)}) to eliminate high price errors.`);
+      } else {
         shouldUpdateStandardPrice = false;
         finalStandardPrice = priceBefore;
-        logLive("PRESERVE_PRICE", `Cannot get BuyBox and current Seller Central price $${priceBefore.toFixed(2)} already yields ${currentLiveRoi.toFixed(2)}% ROI (>= ${targetRoi}%). Leaving price untouched!`);
-      } else {
-        // Live price in Seller Central is below 2% ROI (unprofitable): update to 2% floor price
-        if (floorPrice > 0 && Math.abs(priceBefore - floorPrice) >= 0.01) {
-          finalStandardPrice = floorPrice;
-          shouldUpdateStandardPrice = true;
-          logLive("SET_FLOOR_PRICE", `Current price $${priceBefore.toFixed(2)} has low ROI (${currentLiveRoi !== null ? currentLiveRoi.toFixed(2) : 'N/A'}% < ${targetRoi}%). Updating to 2% floor price: $${finalStandardPrice.toFixed(2)}`);
-        }
+        logLive("PRESERVE_PRICE", `Non-BuyBox product: Current price $${priceBefore.toFixed(2)} already matches exact ${targetRoi}% floor price ($${floorPrice.toFixed(2)}).`);
       }
     }
 
