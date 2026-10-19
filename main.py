@@ -1494,38 +1494,21 @@ def main():
                         target_scraped_price, current_sc_price, unit_cost, weight, own_seller=own_seller_win
                     )
 
-                    # Determine if we can realistically get BuyBox
-                    # 1. Check if rules engine decision concluded we can win BuyBox
-                    is_rules_buybox = any(
-                        k in reason.lower()
-                        for k in ["undercuts competitor", "already wins buybox", "to get buybox"]
-                    )
-                    can_get_buybox_flag = bool(
-                        target_scraped_price > 0
-                        and not own_seller_win
-                        and is_rules_buybox
-                    )
-
                     shipping_val = calculate_shipping_cost(weight, unit_cost)
                     landed_val = unit_cost + shipping_val
                     floor_price_est = round((landed_val * 1.02) / 0.85, 2)
                     undercut_price_est = round(target_scraped_price - 0.10, 2) if target_scraped_price > 0 else 0.0
 
-                    # Double-check: if competitor price allows profitable undercut, we can get BuyBox
-                    if not can_get_buybox_flag and target_scraped_price > 0 and floor_price_est > 0 and undercut_price_est >= floor_price_est and not own_seller_win:
+                    can_get_buybox_flag = False
+                    if own_seller_win:
+                        can_get_buybox_flag = True
+                    elif target_scraped_price > 0 and floor_price_est > 0 and undercut_price_est >= floor_price_est:
                         ref_fee = undercut_price_est * 0.15
                         undercut_roi = ((undercut_price_est - ref_fee - landed_val) / landed_val) * 100
                         if undercut_roi >= settings.TARGET_ROI:
                             can_get_buybox_flag = True
 
-                    target_standard_price = undercut_price_est if can_get_buybox_flag else (floor_price_est if floor_price_est > 0 else price_to_push)
-                    if args.buybox_discounts_only and target_standard_price > 0:
-                        price_to_push = target_standard_price
-                        decision = "UPDATE"
-                        if can_get_buybox_flag:
-                            reason = f"BuyBox and Discounts mode: undercutting competitor (${target_scraped_price:.2f}) to ${target_standard_price:.2f} to win BuyBox"
-                        else:
-                            reason = f"BuyBox and Discounts mode: setting non-BuyBox price to exact {settings.TARGET_ROI}% ROI floor (${target_standard_price:.2f})"
+                    target_standard_price = price_to_push
 
                     push_metrics = calculate_pricing_metrics(unit_cost, price_to_push, weight)
                     output_data["computed_cost_total"] = push_metrics["computed_cost_total"]
@@ -1805,13 +1788,19 @@ def main():
                             undercut_price_est = round(scraped_price - 0.10, 2) if scraped_price > 0 else 0.0
 
                             can_get_buybox_flag = False
-                            if scraped_price > 0 and floor_price_est > 0 and undercut_price_est >= floor_price_est:
+                            if is_buybox_qty1:
+                                can_get_buybox_flag = True
+                                target_standard_price = current_sc_price
+                            elif scraped_price > 0 and floor_price_est > 0 and undercut_price_est >= floor_price_est:
                                 ref_fee = undercut_price_est * 0.15
                                 undercut_roi = ((undercut_price_est - ref_fee - landed_val) / landed_val) * 100
                                 if undercut_roi >= settings.TARGET_ROI:
                                     can_get_buybox_flag = True
-
-                            target_standard_price = undercut_price_est if can_get_buybox_flag else (floor_price_est if floor_price_est > 0 else current_sc_price)
+                                    target_standard_price = undercut_price_est
+                                else:
+                                    target_standard_price = floor_price_est
+                            else:
+                                target_standard_price = floor_price_est if floor_price_est > 0 else current_sc_price
 
                             eligible_tiers = [{"qty": t["qty"], "price": t["price"]} for t in b2b_tiers if t.get("price")]
                             if updater:
