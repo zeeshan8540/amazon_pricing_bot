@@ -173,29 +173,80 @@
     await sleep(3000);
   }
 
+  function isZipOrCityMatch(text, zipCode) {
+    if (!text) return false;
+    const clean = String(text)
+      .replace(/[\u200B-\u200D\uFEFF\u00A0]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLowerCase();
+    const targetZip = String(zipCode || "77713").trim().toLowerCase();
+    if (clean.includes(targetZip)) return true;
+    if ((targetZip === "77713" || targetZip.includes("77713")) && clean.includes("beaumont")) return true;
+    return false;
+  }
+
+  function readCurrentLocationText() {
+    const candidates = [
+      "#glow-ingress-line2",
+      "#glow-ingress-block",
+      "#nav-global-location-slot",
+      "#contextualIngressPtLabel_deliveryShortLine",
+      "#nav-global-location-popover-link",
+      "[data-csa-c-slot-id='nav-global-location-slot']"
+    ];
+    for (const sel of candidates) {
+      const el = document.querySelector(sel);
+      if (el) {
+        const txt = el.textContent || el.getAttribute("aria-label") || "";
+        if (txt.trim()) return txt;
+      }
+    }
+    return "";
+  }
+
   async function ensureLocation(zipCode) {
-    const location = document.querySelector("#glow-ingress-line2");
-    if (compact(location?.textContent).includes(zipCode)) return true;
-    const trigger = document.querySelector("#nav-global-location-slot, #glow-ingress-block");
+    const targetZip = String(zipCode || "77713").trim();
+
+    // 1. If already verified in this session, skip entirely without clicking
+    try {
+      if (sessionStorage.getItem("amazon_location_verified") === targetZip) {
+        return true;
+      }
+    } catch (_e) {}
+
+    // 2. Check if current page location already displays matching zip or city name
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const currentLoc = readCurrentLocationText();
+      if (isZipOrCityMatch(currentLoc, targetZip)) {
+        try { sessionStorage.setItem("amazon_location_verified", targetZip); } catch (_e) {}
+        return true;
+      }
+      if (attempt < 4) await sleep(300);
+    }
+
+    // 3. Only click and open the location picker if location is confirmed NOT matching
+    const trigger = document.querySelector("#nav-global-location-slot, #glow-ingress-block, #nav-global-location-popover-link");
     if (!trigger) return false;
     trigger.click();
     for (let i = 0; i < 20; i += 1) {
       await sleep(250);
       const input = document.querySelector("#GLUXZipUpdateInput");
       if (!input) continue;
-      setNativeValue(input, zipCode);
+      setNativeValue(input, targetZip);
       const apply = document.querySelector("#GLUXZipUpdate");
       if (!apply) return false;
       apply.click();
-      await sleep(3500);
+      await sleep(2500);
       const done = firstVisible([
         "#GLUXConfirmClose", ".a-popover-footer .a-button-input",
         ".a-popover-footer input[type='submit']",
       ]);
       if (done) {
         done.click();
-        await sleep(1500);
+        await sleep(1000);
       }
+      try { sessionStorage.setItem("amazon_location_verified", targetZip); } catch (_e) {}
       return true;
     }
     return false;

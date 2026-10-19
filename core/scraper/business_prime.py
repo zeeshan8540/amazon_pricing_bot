@@ -504,17 +504,30 @@ class BusinessPrimeScraper:
 
     def set_us_zip_code(self, zip_code: str = "77713") -> bool:
         """Sets the Amazon delivery location zip code to ensure US domestic pricing."""
+        if getattr(self, "_location_verified", False):
+            return True
         try:
             try:
-                location_el = WebDriverWait(self.driver, 3).until(
+                location_el = WebDriverWait(self.driver, 2).until(
                     EC.presence_of_element_located((By.ID, "glow-ingress-line2"))
                 )
                 location_text = location_el.text
                 if zip_code in location_text or "77713" in location_text or "Beaumont" in location_text:
                     logger.info(f"Amazon delivery location is already correct: {location_text}")
+                    self._location_verified = True
                     return True
             except Exception:
                 location_text = ""
+
+            try:
+                slot_el = self.driver.find_element(By.CSS_SELECTOR, "#nav-global-location-slot, #glow-ingress-block, #contextualIngressPtLabel_deliveryShortLine")
+                slot_text = slot_el.text
+                if zip_code in slot_text or "77713" in slot_text or "Beaumont" in slot_text:
+                    logger.info(f"Amazon delivery location slot is already correct: {slot_text}")
+                    self._location_verified = True
+                    return True
+            except Exception:
+                pass
 
             logger.info(f"Amazon location currently '{location_text}'. Updating location to US Zip Code {zip_code}...")
             
