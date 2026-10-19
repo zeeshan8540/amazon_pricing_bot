@@ -1494,16 +1494,26 @@ def main():
                     )
 
                     # Determine if we can realistically get BuyBox
-                    shipping_est = 10.99 if weight <= 20 else (weight * 0.55 if weight <= 50 else weight * 0.60)
-                    if unit_cost <= 20: shipping_est += 1.50
-                    landed_est = unit_cost + shipping_est
-                    floor_price_est = round((landed_est * 1.02) / 0.85, 2)
+                    # 1. Check if rules engine decision concluded we can win BuyBox
+                    is_rules_buybox = any(
+                        k in reason.lower()
+                        for k in ["undercuts competitor", "already wins buybox", "to get buybox"]
+                    )
+                    can_get_buybox_flag = bool(
+                        target_scraped_price > 0
+                        and not own_seller_win
+                        and is_rules_buybox
+                    )
+
+                    shipping_val = calculate_shipping_cost(weight, unit_cost)
+                    landed_val = unit_cost + shipping_val
+                    floor_price_est = round((landed_val * 1.02) / 0.85, 2)
                     undercut_price_est = round(target_scraped_price - 0.10, 2) if target_scraped_price > 0 else 0.0
 
-                    can_get_buybox_flag = False
-                    if target_scraped_price > 0 and floor_price_est > 0 and undercut_price_est >= floor_price_est:
+                    # Double-check: if competitor price allows profitable undercut, we can get BuyBox
+                    if not can_get_buybox_flag and target_scraped_price > 0 and floor_price_est > 0 and undercut_price_est >= floor_price_est and not own_seller_win:
                         ref_fee = undercut_price_est * 0.15
-                        undercut_roi = ((undercut_price_est - ref_fee - landed_est) / landed_est) * 100
+                        undercut_roi = ((undercut_price_est - ref_fee - landed_val) / landed_val) * 100
                         if undercut_roi >= settings.TARGET_ROI:
                             can_get_buybox_flag = True
 
@@ -1788,16 +1798,15 @@ def main():
                                 is_unprofitable=is_unprofitable,
                             )
 
-                            shipping_est = 10.99 if weight <= 20 else (weight * 0.55 if weight <= 50 else weight * 0.60)
-                            if unit_cost <= 20: shipping_est += 1.50
-                            landed_est = unit_cost + shipping_est
-                            floor_price_est = round((landed_est * 1.02) / 0.85, 2)
+                            shipping_val = calculate_shipping_cost(weight, unit_cost)
+                            landed_val = unit_cost + shipping_val
+                            floor_price_est = round((landed_val * 1.02) / 0.85, 2)
                             undercut_price_est = round(scraped_price - 0.10, 2) if scraped_price > 0 else 0.0
 
                             can_get_buybox_flag = False
                             if scraped_price > 0 and floor_price_est > 0 and undercut_price_est >= floor_price_est:
                                 ref_fee = undercut_price_est * 0.15
-                                undercut_roi = ((undercut_price_est - ref_fee - landed_est) / landed_est) * 100
+                                undercut_roi = ((undercut_price_est - ref_fee - landed_val) / landed_val) * 100
                                 if undercut_roi >= settings.TARGET_ROI:
                                     can_get_buybox_flag = True
 
@@ -1807,7 +1816,7 @@ def main():
                             if updater:
                                 up_res = updater.update_listing(
                                     asin,
-                                    target_standard_price if args.buybox_discounts_only else current_sc_price,
+                                    target_standard_price,
                                     qty=seller_inventory_qty,
                                     eligible_tiers=eligible_tiers,
                                     preserve_existing_discounts=(len(eligible_tiers) == 0),
