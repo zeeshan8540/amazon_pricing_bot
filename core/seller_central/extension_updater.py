@@ -43,6 +43,7 @@ class SellerCentralExtensionUpdater:
         undercut_price=None,
         floor_price=None,
         competitor_price=None,
+        **kwargs,
     ):
         del driver
         sku = str(sku).strip().upper()

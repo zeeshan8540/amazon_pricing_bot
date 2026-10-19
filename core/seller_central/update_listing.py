@@ -172,6 +172,11 @@ class SellerCentralUpdater:
         unit_cost: float = None,
         weight_lbs: float = None,
         target_roi: float = None,
+        can_get_buybox: bool = False,
+        undercut_price: float = None,
+        floor_price: float = None,
+        competitor_price: float = None,
+        **kwargs,
     ) -> dict:
         """
         Pushes price/quantity updates and B2B discounts to Seller Central.
