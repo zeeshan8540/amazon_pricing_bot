@@ -278,13 +278,16 @@ class SellerCentralUpdater:
 
             if price_input:
                 result["price_before"] = self._parse_input_price(price_input)
-                logger.info(f"Updating Standard Price in table input to ${price:.2f}...")
-                price_input.clear()
-                price_input.send_keys(Keys.CONTROL + "a")
-                price_input.send_keys(Keys.BACKSPACE)
-                price_input.send_keys(f"{price:.2f}")
-                price_input.send_keys(Keys.TAB)
-                time.sleep(1.0)
+                if update_price:
+                    logger.info(f"Updating Standard Price in table input to ${price:.2f}...")
+                    price_input.clear()
+                    price_input.send_keys(Keys.CONTROL + "a")
+                    price_input.send_keys(Keys.BACKSPACE)
+                    price_input.send_keys(f"{price:.2f}")
+                    price_input.send_keys(Keys.TAB)
+                    time.sleep(1.0)
+                else:
+                    logger.info(f"Preserving existing Standard Price ${result['price_before']:.2f} (update_price=False).")
             else:
                 result["error_msg"] = "Standard Price input not found in the matched listing row"
                 return result
@@ -346,11 +349,12 @@ class SellerCentralUpdater:
             if not side_bp_input:
                 result["error_msg"] = "Business Price input not found in side panel"
                 return result
-            logger.info(f"Updating Business Price to ${price:.2f} in side panel...")
+            side_bp_price = price if update_price else (result.get("price_before") or price)
+            logger.info(f"Updating Business Price to ${side_bp_price:.2f} in side panel...")
             side_bp_input.clear()
             side_bp_input.send_keys(Keys.CONTROL + "a")
             side_bp_input.send_keys(Keys.BACKSPACE)
-            side_bp_input.send_keys(f"{price:.2f}")
+            side_bp_input.send_keys(f"{side_bp_price:.2f}")
             time.sleep(0.5)
 
             # Select 'Fixed Price' radio button under Quantity Discounts

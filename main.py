@@ -1306,8 +1306,11 @@ def main():
                             first_seller = get_own_seller_name() or first_seller
                         if first_obs.get("qty", 1) == 1 and own_match:
                             is_buybox_qty1 = True
+                            if scraped_price > 0:
+                                current_sc_price = scraped_price
+                                row["current_price"] = scraped_price
                             own_label = get_own_seller_name() or "Our store"
-                            logger.info(f"Row {row_idx}: {own_label} is BuyBox seller on 1 quantity ({first_seller}).")
+                            logger.info(f"Row {row_idx}: {own_label} is BuyBox seller on 1 quantity ({first_seller}) at ${current_sc_price:.2f}.")
 
                         for obs in observations:
                             if obs.get("qty", 1) > 1 and is_own_seller(obs.get("seller", "")):
@@ -1479,16 +1482,16 @@ def main():
                     qty1_obs = [obs for obs in observations if int(obs.get("qty", 1)) == 1]
                     non_own_qty1 = [obs for obs in qty1_obs if not is_own_seller(obs.get("seller", ""))]
 
-                    if non_own_qty1:
+                    if is_buybox_qty1:
+                        own_seller_win = True
+                        target_scraped_price = scraped_price
+                    elif non_own_qty1:
                         lowest_comp = min(non_own_qty1, key=lambda x: float(x.get("price", 999999)))
                         target_scraped_price = float(lowest_comp["price"])
-                        if current_sc_price > 0 and abs(current_sc_price - target_scraped_price) < 0.01 and (is_buybox_qty1 or is_own_seller(lowest_comp.get("seller", ""))):
-                            own_seller_win = True
-                        else:
-                            own_seller_win = False
+                        own_seller_win = False
                     else:
                         target_scraped_price = scraped_price
-                        own_seller_win = is_buybox_qty1
+                        own_seller_win = False
 
                     decision, reason, price_to_push = evaluate_pricing_decision(
                         target_scraped_price, current_sc_price, unit_cost, weight, own_seller=own_seller_win
@@ -1519,7 +1522,9 @@ def main():
                     # strictly undercuts the competitor with healthy ROI (>= TARGET_ROI).
                     # If our price is higher than competitor (e.g. competitor is below 2% ROI floor and we
                     # set floor price), we do NOT have BuyBox and preserve the existing status.
-                    if non_own_qty1:
+                    if own_seller_win:
+                        is_buybox_qty1 = True
+                    elif non_own_qty1:
                         is_buybox_qty1 = bool(
                             price_to_push < target_scraped_price
                             and (push_metrics["computed_roi_pct"]) >= settings.TARGET_ROI
@@ -1643,6 +1648,7 @@ def main():
                         "decision": decision,
                         "reason": reason,
                         "price_to_push": price_to_push,
+                        "update_price": (decision == "UPDATE" and not reason.startswith("Keep Standard Price")),
                         "b2b_results": b2b_results,
                         "sheet_tiers": sheet_tiers,
                         "sheet_sync_ok": sheet_sync_ok,
@@ -1767,6 +1773,9 @@ def main():
                                 first_seller = str(first_obs.get("seller") or scrape_res.get("seller") or "")
                                 if first_obs.get("qty", 1) == 1 and is_own_seller(first_seller):
                                     is_buybox_qty1 = True
+                                    if scraped_price > 0:
+                                        current_sc_price = scraped_price
+                                        row["current_price"] = scraped_price
                                 for obs in observations:
                                     if obs.get("qty", 1) > 1 and is_own_seller(obs.get("seller", "")):
                                         has_mega_discounts = True
@@ -1810,7 +1819,7 @@ def main():
                                     qty=seller_inventory_qty,
                                     eligible_tiers=eligible_tiers,
                                     preserve_existing_discounts=(len(eligible_tiers) == 0),
-                                    update_price=True,
+                                    update_price=(not is_buybox_qty1),
                                     unit_cost=unit_cost,
                                     weight_lbs=weight,
                                     target_roi=getattr(settings, "TARGET_ROI", 2.0),

@@ -1025,7 +1025,11 @@ async function runSellerCentralBridgeJob(job) {
     let finalStandardPrice = priceBefore;
     let shouldUpdateStandardPrice = false;
 
-    if (targetStandardPrice > 0 && Math.abs(priceBefore - targetStandardPrice) >= 0.01) {
+    if (job.update_price === false) {
+      finalStandardPrice = priceBefore;
+      shouldUpdateStandardPrice = false;
+      logLive("PRESERVE_PRICE", `Preserving existing Standard Price $${priceBefore.toFixed(2)} (job.update_price is false)`);
+    } else if (targetStandardPrice > 0 && Math.abs(priceBefore - targetStandardPrice) >= 0.01) {
       finalStandardPrice = targetStandardPrice;
       shouldUpdateStandardPrice = true;
       if (job.can_get_buybox && Number(job.undercut_price) > 0 && Math.abs(finalStandardPrice - Number(job.undercut_price)) < 0.02) {
@@ -1117,7 +1121,8 @@ async function runSellerCentralBridgeJob(job) {
     }
 
     // 6. Fill Business Price and press Enter to reveal Quantity Discounts section
-    const targetPriceStr = Number(job.price).toFixed(2);
+    const activeBpPrice = (job.update_price === false ? (priceBefore || finalStandardPrice || job.price) : (finalStandardPrice || job.price));
+    const targetPriceStr = Number(activeBpPrice).toFixed(2);
     if (job.remove_business_price) {
       logLive("CLEAR_BP", "Clearing Business Price...");
       await commitValue(businessPrice, "");
@@ -1148,7 +1153,7 @@ async function runSellerCentralBridgeJob(job) {
       await sleep(400);
 
       // Verify business price wasn't lost when toggling radio
-      if (Math.abs(parsePrice(businessPrice) - Number(job.price)) >= 0.01) {
+      if (Math.abs(parsePrice(businessPrice) - Number(targetPriceStr)) >= 0.01) {
         await commitValue(businessPrice, targetPriceStr);
         await sleep(250);
       }

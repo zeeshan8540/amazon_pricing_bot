@@ -126,6 +126,13 @@ class PipelinedSellerCentralWorker:
         dry_run = self.dry_run
         args = self.args
 
+        # Determine whether Seller Central update is needed
+        should_update_price = bool(task.get("update_price", (decision == "UPDATE" and not str(task.get("reason", "")).startswith("Keep Standard Price"))))
+        has_tier_mutations = bool(b2b_results) or bool(task.get("unprofitable_mega_discount_seen"))
+        has_inventory_mutation = (seller_inventory_qty is not None and combined_seller_update)
+
+        needs_seller_update = should_update_price or has_tier_mutations or has_inventory_mutation
+
         if not inventory_ok:
             output_data["seller_central_price_after"] = current_sc_price
             if self.seller_product_not_found_fn(inventory_result):
@@ -141,6 +148,11 @@ class PipelinedSellerCentralWorker:
                 )
                 output_data["decision_reason"] = f"Seller Central inventory update failed: {output_data['error_message']}"
                 logger.error("Row %s Seller Central inventory update failed: %s", row_idx, output_data["error_message"])
+        elif not needs_seller_update:
+            logger.info("Row %s (%s): Standard Price, discounts, and inventory unchanged; skipping Seller Central update.", row_idx, asin)
+            output_data["seller_central_price_after"] = current_sc_price
+            output_data["update_status"] = "DRY_RUN_SKIPPED" if dry_run else ("SUCCESS" if inventory_result else "NO_CHANGE")
+            output_data["error_message"] = ""
         elif decision in ("UPDATE", "SKIP"):
             if not sheet_sync_ok:
                 update_res = {
@@ -169,7 +181,7 @@ class PipelinedSellerCentralWorker:
                     qty=seller_inventory_qty if combined_seller_update else None,
                     driver=self.sc_driver,
                     tiers_to_apply=b2b_results,
-                    update_price=(decision == "UPDATE" or getattr(self.args, "buybox_discounts_only", False)),
+                    update_price=should_update_price,
                     unit_cost=task.get("unit_cost"),
                     weight_lbs=task.get("weight"),
                     target_roi=task.get("target_roi", 2.0),
