@@ -184,5 +184,25 @@ class TestContinueShoppingSbo(unittest.TestCase):
             self.assertEqual(res["status"], "SUCCESS")
             self.assertEqual(res["price"], 45.0)
 
+    def test_normal_product_with_buybox_opens_side_panel_before_captcha(self):
+        asin = "B01NORMAL1"
+        self.scraper.use_sbo_mode = False
+        with patch.object(self.scraper, "navigate_to_asin", return_value=True),              patch.object(self.scraper, "is_continue_shopping_page", return_value=False),              patch.object(self.scraper, "set_us_zip_code", return_value=True),              patch.object(self.scraper, "check_auth_or_captcha", return_value="OK"),              patch.object(self.scraper, "find_and_click_see_all_buying_options", return_value=True) as mock_see_all,              patch.object(self.scraper, "extract_offer_data", return_value={"price": 15.60, "seller": "Infinity,LLC"}),              patch.object(self.scraper, "_scrape_side_panel_offers", return_value={"status": "SUCCESS", "price": 15.60, "b2b_tiers": []}) as mock_side_panel,              patch("time.sleep"):
+
+            res = self.scraper.scrape_asin_details(asin, max_quantity=5)
+            self.assertEqual(res["status"], "SUCCESS")
+            mock_see_all.assert_called_once()
+            mock_side_panel.assert_called_once_with(asin, 5, main_seller="Infinity,LLC", main_price=15.60)
+
+    def test_after_seeing_captcha_switches_to_sbo_mode(self):
+        asin = "B01CAPTCHA"
+        self.scraper.use_sbo_mode = False
+        with patch.object(self.scraper, "navigate_to_asin", return_value=True),              patch.object(self.scraper, "is_continue_shopping_page", return_value=False),              patch.object(self.scraper, "set_us_zip_code", return_value=True),              patch.object(self.scraper, "check_auth_or_captcha", return_value="CAPTCHA"),              patch.object(self.scraper, "_scrape_via_sbo_links", return_value={"status": "SUCCESS", "price": 20.0, "b2b_tiers": []}) as mock_sbo,              patch("time.sleep"):
+
+            res = self.scraper.scrape_asin_details(asin, max_quantity=2)
+            self.assertEqual(res["status"], "SUCCESS")
+            self.assertTrue(self.scraper.use_sbo_mode)
+            mock_sbo.assert_called_once_with(asin, 2)
+
 if __name__ == "__main__":
     unittest.main()

@@ -714,15 +714,18 @@ def output_data_to_row_updates(output_data: Dict[str, Any]) -> List[Any]:
         if 0 <= offset < num_cols:
             if field == "updated_result":
                 explicit = str(output_data.get(field, "")).strip()
-                if explicit:
+                if explicit in {"Updated", "Not Updated"}:
                     row_values[offset] = explicit
                 else:
                     update_status = str(output_data.get("update_status", "")).strip().upper()
-                    row_values[offset] = (
-                        "Updated"
-                        if update_status in {"SUCCESS", "QUEUED_FLAT_FILE", "UPDATED"}
-                        else "Not Updated"
+                    decision = str(output_data.get("decision", "")).strip().upper()
+                    error_msg = str(output_data.get("error_message", "")).strip()
+                    is_error = (
+                        update_status in {"FAILED", "ERROR", "SCRAPE_FAILED", "NOT_LISTED"}
+                        or decision in {"NOT_LISTED"}
+                        or (bool(error_msg) and update_status not in {"SUCCESS", "NO_CHANGE", "DRY_RUN_SKIPPED", "QUEUED_FLAT_FILE", "UPDATED"})
                     )
+                    row_values[offset] = "Not Updated" if is_error else "Updated"
             else:
                 row_values[offset] = output_data.get(field, "")
 

@@ -342,6 +342,7 @@
     if (!job || !job.asin) throw new Error("Missing bridge job");
     await sleep(1200);
     if (isContinueShoppingPage()) {
+      window.__useSboMode = true;
       clickContinueShoppingButton();
       await sleep(3500);
       const sboUrl = `https://www.amazon.com/dp/${job.asin}?th=1&qty=1&sbo=RZvfv%2F%2FHxDF%2BO5021pAnSA%3D%3D`;
@@ -355,6 +356,9 @@
     }
     const blocked = authStatus();
     if (blocked !== "OK") {
+      if (isContinueShoppingPage() || blocked === "CAPTCHA") {
+        window.__useSboMode = true;
+      }
       if (isContinueShoppingPage()) {
         clickContinueShoppingButton();
         await sleep(3500);
@@ -375,26 +379,76 @@
     let ranges = [];
     let observations = [];
 
-    const offerTrigger = firstVisible([
-      "a[href*='buyingOptions']", "#buybox-seeAllBuyingOffer",
-      "#buybox-seeAllBuyingOffer-announce", "#olpLinkWidget_feature_div a",
-      "a[href*='olp']",
-    ]);
-    if (offerTrigger) {
-      offerTrigger.scrollIntoView({block: "center"});
-      offerTrigger.click();
-      for (let i = 0; i < 20 && !visible(document.querySelector("#aod-offer-list")); i += 1) {
-        await sleep(250);
+    let sidePanel = visible(document.querySelector("#aod-offer-list"));
+    if (!sidePanel && !window.__useSboMode) {
+      let offerTrigger = firstVisible([
+        "#buybox-seeAllBuyingOffer",
+        "#buybox-seeAllBuyingOffer-announce",
+        "#all-buying-options-announce",
+        "#all-buying-options",
+        "a[href*='buyingOptions']",
+        "a[href*='all-buying-options']",
+        "a[href*='aod=1']",
+        "a[href*='bulk']",
+        "input[name='submit.see-all-buying-choices']",
+        "#unqualifiedBuyBox_feature_div a",
+        "#unqualifiedBuyBox_feature_div button",
+        "[data-action='show-all-offers-display']",
+        "#aod-ingress-link",
+        "#olpLinkWidget_feature_div a",
+        "#moreBuyingChoices_feature_div a",
+        "#olp-upd-new a",
+        "a[href*='olp']",
+        "#exports_desktop_qualifiedBuybox_buyNow_feature_div ~ div a",
+        "#desktop_buybox a[href*='buyingOptions']",
+        "#desktop_buybox a[href*='offer-listing']",
+      ]);
+      if (!offerTrigger) {
+        const candidates = document.querySelectorAll(
+          "#unqualifiedBuyBox_feature_div a, #unqualifiedBuyBox_feature_div button, #desktop_buybox button, #desktop_buybox a, #buybox button, #buybox a, #exports_desktop_qualifiedBuybox_buyNow_feature_div a, #tabular-buybox a"
+        );
+        for (const el of candidates) {
+          const text = (el.textContent || el.value || "").trim().toLowerCase();
+          if (
+            text.includes("see all buying option") ||
+            text.includes("all buying option") ||
+            text.includes("buying choices") ||
+            text.includes("buying in bulk") ||
+            text.includes("buy in bulk") ||
+            text.includes("other sellers on amazon")
+          ) {
+            offerTrigger = el;
+            break;
+          }
+        }
+      }
+      if (offerTrigger) {
+        offerTrigger.scrollIntoView({block: "center"});
+        offerTrigger.click();
+        for (let i = 0; i < 20 && !visible(document.querySelector("#aod-offer-list")); i += 1) {
+          await sleep(250);
+        }
+      }
+      sidePanel = visible(document.querySelector("#aod-offer-list"));
+      if (!sidePanel && !window.location.href.includes("aod=1")) {
+        const aodUrl = `https://www.amazon.com/dp/${job.asin}/ref=olp-opf-redir?aod=1&th=1`;
+        window.location.href = aodUrl;
+        await sleep(3000);
+        sidePanel = visible(document.querySelector("#aod-offer-list"));
       }
     }
 
-    const sidePanel = visible(document.querySelector("#aod-offer-list"));
     if (sidePanel) {
       let firstOffer = document.querySelector("#aod-pinned-offer, #aod-offer");
       if (!firstOffer) return {status: "FAILED", error_msg: "Empty offers panel"};
       await expandOfferDetails(firstOffer);
       basePrice = activePrice(firstOffer);
       baseSeller = activeSeller(firstOffer);
+      if (!(basePrice > 0)) basePrice = activePrice();
+      if (!baseSeller || baseSeller === "Amazon") {
+        const mainSeller = activeSeller();
+        if (mainSeller && mainSeller !== "Amazon") baseSeller = mainSeller;
+      }
       if (!(basePrice > 0)) return {status: "FAILED", error_msg: "Base price not found in offers panel"};
       ranges = [{start_qty: 1, end_qty: 1, price: basePrice, seller: baseSeller}];
       observations = [{qty: 1, price: basePrice, seller: baseSeller}];

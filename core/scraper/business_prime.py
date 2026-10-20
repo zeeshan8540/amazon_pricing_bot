@@ -859,11 +859,22 @@ class BusinessPrimeScraper:
                     "#buybox-seeAllBuyingOffer-announce",
                     "#all-buying-options-announce",
                     "#all-buying-options",
+                    "a[href*='buyingOptions']",
+                    "a[href*='all-buying-options']",
+                    "a[href*='aod=1']",
+                    "a[href*='bulk']",
                     "input[name='submit.see-all-buying-choices']",
                     "#unqualifiedBuyBox_feature_div a",
                     "#unqualifiedBuyBox_feature_div button",
                     "[data-action='show-all-offers-display']",
-                    "#aod-ingress-link"
+                    "#aod-ingress-link",
+                    "#olpLinkWidget_feature_div a",
+                    "#moreBuyingChoices_feature_div a",
+                    "#olp-upd-new a",
+                    "a[href*='olp']",
+                    "#exports_desktop_qualifiedBuybox_buyNow_feature_div ~ div a",
+                    "#desktop_buybox a[href*='buyingOptions']",
+                    "#desktop_buybox a[href*='offer-listing']"
                 ];
                 for (const sel of selectors) {
                     const el = document.querySelector(sel);
@@ -878,14 +889,17 @@ class BusinessPrimeScraper:
                     }
                 }
                 const candidates = document.querySelectorAll(
-                    "#unqualifiedBuyBox_feature_div a, #unqualifiedBuyBox_feature_div button, #desktop_buybox button, #desktop_buybox a, #buybox button, #buybox a"
+                    "#unqualifiedBuyBox_feature_div a, #unqualifiedBuyBox_feature_div button, #desktop_buybox button, #desktop_buybox a, #buybox button, #buybox a, #exports_desktop_qualifiedBuybox_buyNow_feature_div a, #tabular-buybox a"
                 );
                 for (const el of candidates) {
                     const text = (el.textContent || el.value || "").trim().toLowerCase();
                     if (
                         text.includes("see all buying option") ||
                         text.includes("all buying option") ||
-                        text.includes("buying choices")
+                        text.includes("buying choices") ||
+                        text.includes("buying in bulk") ||
+                        text.includes("buy in bulk") ||
+                        text.includes("other sellers on amazon")
                     ) {
                         if (el.tagName === 'A') {
                             el.removeAttribute('target');
@@ -1182,10 +1196,16 @@ class BusinessPrimeScraper:
 
         return handled
 
-    def _scrape_side_panel_offers(self, asin: str, max_quantity: int) -> Dict[str, Any]:
+    def _scrape_side_panel_offers(
+        self,
+        asin: str,
+        max_quantity: int,
+        main_seller: str = "",
+        main_price: float = 0.0,
+    ) -> Dict[str, Any]:
         """
         Scrapes competitor offer and quantity discount tiers from an already opened AOD side panel.
-        Used for suppressed Buy Box products where SBO links cannot find prices.
+        Used before captcha for all products to reliably extract actual discount pricing.
         """
         self.ensure_valid_window()
         result = {
@@ -1246,10 +1266,14 @@ class BusinessPrimeScraper:
             except Exception:
                 continue
 
-        if not base_seller or base_seller.lower() == "amazon":
+        if (not base_seller or base_seller.lower() == "amazon") and main_seller and main_seller.lower() != "amazon":
+            base_seller = main_seller
+        elif not base_seller:
             base_seller = "Amazon"
 
-        if base_price <= 0.0:
+        if base_price <= 0.0 and main_price > 0.0:
+            base_price = main_price
+        elif base_price <= 0.0:
             base_price = parse_base_price(self.driver.page_source)
 
         if base_price <= 0.0:
@@ -1568,11 +1592,11 @@ class BusinessPrimeScraper:
         # Ensure valid window before starting scrape
         self.ensure_valid_window()
 
-        # SBO Mode: if previously triggered by Continue Shopping screen,
-        # normal products use direct sbo links; suppressed buybox products skip SBO and use side panel.
+        # SBO Mode: if previously triggered by Continue Shopping screen or captcha,
+        # bot only uses direct sbo links.
         if self.use_sbo_mode:
             logger.info(
-                f"SBO mode active: checking ASIN {asin} via sbo links (suppressed products will automatically skip to side panel)."
+                f"SBO mode active (triggered after captcha): checking ASIN {asin} only via direct sbo links."
             )
             return self._scrape_via_sbo_links(asin, max_quantity)
 
@@ -1593,11 +1617,11 @@ class BusinessPrimeScraper:
 
         time.sleep(1.5)
 
-        # Check if Amazon Business showed the 'Continue shopping' interstitial screen
+        # Check if Amazon Business showed the 'Continue shopping' interstitial screen or captcha
         if self.is_continue_shopping_page():
             logger.info(
                 f"Amazon Business 'Continue shopping' screen detected for ASIN {asin}! "
-                "Activating SBO mode for normal products and resolving interstitial..."
+                "Activating SBO mode after captcha and checking via sbo link..."
             )
             self.use_sbo_mode = True
             qty1_url = f"{self.base_url}/dp/{asin}?th=1&qty=1&sbo=RZvfv%2F%2FHxDF%2BO5021pAnSA%3D%3D"
@@ -1612,11 +1636,19 @@ class BusinessPrimeScraper:
             if self.is_continue_shopping_page():
                 logger.info(
                     f"Amazon Business 'Continue shopping' screen detected during captcha check for ASIN {asin}! "
-                    "Activating SBO mode for normal products and resolving interstitial..."
+                    "Activating SBO mode after captcha and checking via sbo link..."
                 )
                 self.use_sbo_mode = True
                 qty1_url = f"{self.base_url}/dp/{asin}?th=1&qty=1&sbo=RZvfv%2F%2FHxDF%2BO5021pAnSA%3D%3D"
                 self.handle_continue_shopping_if_present(reopen_url=qty1_url)
+                return self._scrape_via_sbo_links(asin, max_quantity)
+
+            if status in ("CAPTCHA", "ROBOT_CHECK"):
+                logger.info(
+                    f"Captcha/Robot check detected ({status}) for ASIN {asin}! "
+                    "Activating SBO mode after captcha and checking via sbo link..."
+                )
+                self.use_sbo_mode = True
                 return self._scrape_via_sbo_links(asin, max_quantity)
 
             result["status"] = status
@@ -1625,24 +1657,23 @@ class BusinessPrimeScraper:
             return result
 
         try:
-            # Read main page Buy Box data first
+            # Read main page Buy Box data first (useful for baseline seller and price)
             main_data = self.extract_offer_data()
             main_price = main_data.get("price", 0.0)
             if main_price <= 0.0:
                 main_price = parse_base_price(self.driver.page_source)
+            main_seller = main_data.get("seller", "")
 
-            # Suppressed BuyBox check: ONLY if main_price <= 0 or BuyBox is suppressed
-            is_side_sheet = False
-            if main_price <= 0.0 or self.is_buybox_suppressed():
-                logger.info("Suppressed Buy Box detected on ASIN %s. Checking 'See All Buying Options'...", asin)
-                is_side_sheet = self.find_and_click_see_all_buying_options()
-                if not is_side_sheet:
-                    logger.info("Navigating with /ref=olp-opf-redir?aod=1&th=1 to open side panel for suppressed ASIN %s...", asin)
-                    if self.open_direct_offers_panel(asin):
-                        is_side_sheet = True
+            # Before captcha: always open the side panel to check discounts!
+            logger.info("Before captcha: opening side panel to check discounts for ASIN %s...", asin)
+            is_side_sheet = self.find_and_click_see_all_buying_options()
+            if not is_side_sheet:
+                logger.info("Navigating with /ref=olp-opf-redir?aod=1&th=1 to open side panel for ASIN %s...", asin)
+                if self.open_direct_offers_panel(asin):
+                    is_side_sheet = True
 
             if is_side_sheet:
-                return self._scrape_side_panel_offers(asin, max_quantity)
+                return self._scrape_side_panel_offers(asin, max_quantity, main_seller=main_seller, main_price=main_price)
 
             # Normal product with Buy Box: proceed directly with main page offer data!
             main_seller = main_data.get("seller", "")

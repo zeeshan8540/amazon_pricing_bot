@@ -140,9 +140,11 @@ class PipelinedSellerCentralWorker:
                 output_data["decision"] = "NOT_LISTED"
                 output_data["decision_reason"] = "No product found"
                 output_data["update_status"] = "NOT_LISTED"
+                output_data["updated_result"] = "Not Updated"
                 output_data["error_message"] = "No product found"
             else:
                 output_data["update_status"] = "FAILED"
+                output_data["updated_result"] = "Not Updated"
                 output_data["error_message"] = str(
                     inventory_result.get("error_msg") if isinstance(inventory_result, dict) else "FBM inventory update failed"
                 )
@@ -152,6 +154,7 @@ class PipelinedSellerCentralWorker:
             logger.info("Row %s (%s): Standard Price, discounts, and inventory unchanged; skipping Seller Central update.", row_idx, asin)
             output_data["seller_central_price_after"] = current_sc_price
             output_data["update_status"] = "DRY_RUN_SKIPPED" if dry_run else ("SUCCESS" if inventory_result else "NO_CHANGE")
+            output_data["updated_result"] = "Updated"
             output_data["error_message"] = ""
         elif decision in ("UPDATE", "SKIP"):
             if not sheet_sync_ok:
@@ -201,6 +204,7 @@ class PipelinedSellerCentralWorker:
                 output_data["seller_central_price_after"] = current_sc_price
                 output_data["seller_central_qty_after"] = None
                 output_data["update_status"] = "NOT_LISTED"
+                output_data["updated_result"] = "Not Updated"
                 output_data["error_message"] = "No product found"
             else:
                 output_data["seller_central_price_after"] = update_res["price_after"]
@@ -208,13 +212,17 @@ class PipelinedSellerCentralWorker:
                     output_data["seller_central_qty_after"] = update_res.get("qty_after")
                 output_data["update_status"] = update_res["status"]
                 output_data["error_message"] = update_res["error_msg"]
-                if update_res["status"] not in ("SUCCESS", "DRY_RUN_SKIPPED", "QUEUED_FLAT_FILE"):
+                if update_res["status"] not in ("SUCCESS", "DRY_RUN_SKIPPED", "QUEUED_FLAT_FILE", "NO_CHANGE"):
+                    output_data["updated_result"] = "Not Updated"
                     output_data["decision_reason"] = f"Seller Central update failed: {update_res.get('error_msg') or update_res.get('status')}"
                     logger.error("Row %s Seller Central update failed [%s]: %s", row_idx, update_res.get("status"), update_res.get("error_msg"))
+                else:
+                    output_data["updated_result"] = "Updated"
         else:
             # SKIP and review decisions
             output_data["seller_central_price_after"] = current_sc_price
             output_data["update_status"] = "DRY_RUN_SKIPPED" if dry_run else ("SUCCESS" if inventory_result else "NO_CHANGE")
+            output_data["updated_result"] = "Updated"
             output_data["error_message"] = ""
 
         self._write_final_row(task)

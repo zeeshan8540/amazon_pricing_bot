@@ -227,8 +227,24 @@ class TestSheetsIntegration(unittest.TestCase):
             client.sheet.updates,
             [("BC3997:BF3997", [[
                 "2026-07-17", "19:32:49", "Keep Standard Price at $40.87.",
-                "Not Updated"
+                "Updated"
             ]])],
+        )
+
+        # Failure/error status must write 'Not Updated'
+        writer.write_row_results(3998, {
+            "bot_run_date": "2026-07-17",
+            "bot_run_time": "19:32:50",
+            "decision_reason": "Update failed",
+            "update_status": "FAILED",
+            "error_message": "Inventory failure",
+        })
+        self.assertEqual(
+            client.sheet.updates[-1],
+            ("BC3998:BF3998", [[
+                "2026-07-17", "19:32:50", "Update failed",
+                "Not Updated"
+            ]]),
         )
 
     def test_pricing_inputs_are_atomic_and_allowlisted(self):
