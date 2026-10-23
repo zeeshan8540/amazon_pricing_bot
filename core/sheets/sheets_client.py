@@ -628,6 +628,7 @@ class SheetsClient:
                                     formulas["margin_formula"] = val_str
                                 elif col_char == tier_profit_col:
                                     formulas[f"{tier_profit_col}_tier_profit"] = val_str
+                                    formulas["tier_profit_formula"] = val_str
 
                     # If we found at least base_roi and tier_roi, break
                     if (base_roi_col in formulas or "base_roi_formula" in formulas) and (tier_roi_col in formulas or "tier_roi_formula" in formulas):
