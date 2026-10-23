@@ -9,7 +9,7 @@ import json
 from config.settings import settings
 from core.sheets.sheets_client import SheetsClient
 from core.sheets.writer import SheetsWriter
-from core.sheets.column_map import is_column_read_only
+from core.sheets.column_map import is_column_read_only, get_col_letter
 from core.pipeline.pipelined_worker import PipelinedSellerCentralWorker
 from core.browser.gologin_session import GoLoginSession
 from core.browser.chrome_profile import ChromeProfileSession
