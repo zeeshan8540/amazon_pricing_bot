@@ -558,7 +558,7 @@ class SheetsClient:
         base_cost_col = index_to_col_letter(get_col_idx("cost"))
         base_ship_col = index_to_col_letter(get_col_idx("shipping"))
         base_landed_col = index_to_col_letter(get_col_idx("landed_cost") or (get_col_idx("cost") + 1))
-        base_profit_col = index_to_col_letter(get_col_idx("profit"))
+        base_profit_col = index_to_col_letter(get_col_idx("base_profit") or get_col_idx("profit"))
         base_roi_col = index_to_col_letter(get_col_idx("base_roi") or get_col_idx("roi"))
         base_margin_col = index_to_col_letter(get_col_idx("margin"))
 
@@ -622,6 +622,7 @@ class SheetsClient:
                                 elif col_char == base_profit_col:
                                     formulas[f"{base_profit_col}_profit"] = val_str
                                     formulas["profit_formula"] = val_str
+                                    formulas["base_profit_formula"] = val_str
                                 elif col_char == base_margin_col:
                                     formulas[f"{base_margin_col}_margin"] = val_str
                                     formulas["margin_formula"] = val_str

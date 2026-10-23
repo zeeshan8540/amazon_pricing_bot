@@ -1262,8 +1262,9 @@ def main():
                         row.get("weight_lbs", 0),
                         absolute_max=settings.MAX_QUANTITY_CHECK,
                     )
+                    weight_col_str = get_col_letter("weight") or "M"
                     logger.info(
-                        "Row %s phase 2/4: column M weight is %.4f LB; checking "
+                        f"Row %s phase 2/4: column {weight_col_str} weight is %.4f LB; checking ",
                         "Business Prime only through quantity %s (floor(50 / LB), cap %s)...",
                         row_idx,
                         row.get("weight_lbs", 0),
@@ -1373,9 +1374,9 @@ def main():
                                     logger.info(f"Row {row_idx}: Stored cost=${unit_cost:.2f} in memory for single-call batch write.")
                             weight = float(row.get("weight_lbs") or row.get("weight") or 0.0)
                             if qty > 1:
-                                metrics = calculate_quantity_tier_roi(target_price, unit_cost, weight, qty)
+                                metrics = calculate_quantity_tier_roi(target_price, unit_cost, weight, qty, row_context=row)
                             else:
-                                metrics = calculate_pricing_metrics(unit_cost, target_price, weight)
+                                metrics = calculate_pricing_metrics(unit_cost, target_price, weight, row_context=row)
                             evaluated = {
                                 "qty": qty,
                                 "price": target_price,

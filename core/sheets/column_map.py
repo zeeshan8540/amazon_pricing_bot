@@ -85,8 +85,8 @@ FIELD_ALIASES: Dict[str, List[str]] = {
     "cost": ["source cost", "cost", "unit cost", "prime cost", "supplier cost", "buy cost", "item cost"],
     "landed_cost": ["landed cost", "total cost", "cost total"],
     "base_profit": ["base profit", "unit profit", "target profit"],
-    "base_roi": ["base roi", "base roi%", "roi", "roi%", "roi %", "return on investment", "base return on investment"],
-    "profit": ["calculated profit", "profit", "net profit", "unit profit", "base profit"],
+    "base_roi": ["base roi", "base roi%", "return on investment", "base return on investment"],
+    "profit": ["profit", "net profit"],
     "margin": ["calculated margin", "margin", "margin %", "margin%", "profit margin", "profit%", "base profit%", "base profit %"],
     "disc": ["disc", "discount", "disc flag", "discount type"],
     "temp_qty": ["temporary quantity", "temporary qty", "temp qty", "qty input", "calculation qty", "qty", "quantity"],
@@ -97,10 +97,10 @@ FIELD_ALIASES: Dict[str, List[str]] = {
     "tier_dis_price": ["dis price", "discount price", "tier dis price"],
     "tier_cost": ["cost on quantity", "buy cost on quantity", "cost on qty", "tier cost", "dis cost"],
     "tier_total_cost": ["discounts total cost", "discount total cost", "total cost on quantity", "discounts cost", "tier total cost", "total cost"],
-    "tier_profit": ["calculated profit", "tier profit", "discount profit", "discounts profit", "profit"],
+    "tier_profit": ["calculated profit", "tier profit", "discount profit", "discounts profit"],
     "tier_pct_off": ["%age off", "% age off", "percentage off", "percent off", "% off", "pct off"],
-    "tier_roi": ["calculated roi", "calculated roi%", "tier roi", "tier roi%", "roi %", "roi%"],
-    "roi": ["calculated roi", "calculated roi%", "tier roi", "tier roi%", "roi %", "roi%"],
+    "tier_roi": ["calculated roi", "calculated roi%", "tier roi", "tier roi%"],
+    "roi": ["roi", "roi%", "roi %"],
     "tier1_desc": ["tier 1 description", "tier 1 desc", "tier 1 details"],
     "tier1_qty": ["tier 1 quantity", "tier 1 qty"],
     "tier1_price": ["tier 1 price", "tier 1 discount price"],
@@ -228,19 +228,20 @@ def get_col_idx(canonical_name: str) -> int:
     if canonical_name in ACTIVE_COL_POSITIONS:
         return ACTIVE_COL_POSITIONS[canonical_name]
 
-    # Semantic aliases and dual linkage
-    if canonical_name == "tier_roi" and "roi" in ACTIVE_COL_POSITIONS:
-        return ACTIVE_COL_POSITIONS["roi"]
-    if canonical_name == "roi" and "tier_roi" in ACTIVE_COL_POSITIONS:
-        return ACTIVE_COL_POSITIONS["tier_roi"]
-    if canonical_name == "profit" and "tier_profit" in ACTIVE_COL_POSITIONS:
-        return ACTIVE_COL_POSITIONS["tier_profit"]
-    if canonical_name == "tier_profit" and "profit" in ACTIVE_COL_POSITIONS:
-        return ACTIVE_COL_POSITIONS["profit"]
-    if canonical_name == "base_profit" and "profit" in ACTIVE_COL_POSITIONS:
-        return ACTIVE_COL_POSITIONS["profit"]
-    if canonical_name == "base_roi" and "roi" in ACTIVE_COL_POSITIONS:
-        return ACTIVE_COL_POSITIONS["roi"]
+    # Semantic aliases and fallback linkage (strictly preserving user distinctions)
+    if canonical_name == "base_profit":
+        return ACTIVE_COL_POSITIONS.get("profit", 0)
+    if canonical_name == "tier_profit":
+        return ACTIVE_COL_POSITIONS.get("profit", 0)
+    if canonical_name == "profit":
+        return ACTIVE_COL_POSITIONS.get("base_profit", ACTIVE_COL_POSITIONS.get("tier_profit", 0))
+
+    if canonical_name == "base_roi":
+        return ACTIVE_COL_POSITIONS.get("roi", 0)
+    if canonical_name == "tier_roi":
+        return ACTIVE_COL_POSITIONS.get("roi", 0)
+    if canonical_name == "roi":
+        return ACTIVE_COL_POSITIONS.get("tier_roi", ACTIVE_COL_POSITIONS.get("base_roi", 0))
 
     # When explicit user mappings are active, do NOT fall back to hardcoded defaults
     if EXPLICIT_USER_MAPPINGS:
@@ -432,7 +433,7 @@ def load_column_mappings(mappings_input: Any = None) -> Dict[str, int]:
             os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "column_mappings.json"),
         ]
         # Skip APPDATA desktop-config.json during automated test discovery/execution
-        is_testing = any(tok in " ".join(sys.argv).lower() for tok in ["test", "unittest", "pytest"])
+        is_testing = any(tok in " ".join(sys.argv).lower() for tok in ["test", "unittest", "pytest"]) or "unittest" in sys.modules
         if not is_testing:
             candidate_paths.append(
                 os.path.join(os.getenv("APPDATA", ""), "amazon-repricer-distribution", "desktop-config.json")
@@ -509,21 +510,21 @@ def load_column_mappings(mappings_input: Any = None) -> Dict[str, int]:
                 ACTIVE_COL_POSITIONS[canonical] = col_idx
                 EXPLICIT_USER_MAPPINGS[canonical] = col_idx
 
-                # Dual-link semantically coupled keys
+                # Dual-link semantically coupled keys only when the other key is not already mapped
                 if canonical == "tier_roi":
-                    ACTIVE_COL_POSITIONS["roi"] = col_idx
-                    EXPLICIT_USER_MAPPINGS["roi"] = col_idx
+                    if "roi" not in EXPLICIT_USER_MAPPINGS and "roi" not in ACTIVE_COL_POSITIONS:
+                        ACTIVE_COL_POSITIONS["roi"] = col_idx
+                elif canonical == "base_roi":
+                    if "roi" not in EXPLICIT_USER_MAPPINGS and "roi" not in ACTIVE_COL_POSITIONS:
+                        ACTIVE_COL_POSITIONS["roi"] = col_idx
                 elif canonical == "roi":
-                    ACTIVE_COL_POSITIONS["tier_roi"] = col_idx
-                    EXPLICIT_USER_MAPPINGS["tier_roi"] = col_idx
+                    if "tier_roi" not in EXPLICIT_USER_MAPPINGS and "tier_roi" not in ACTIVE_COL_POSITIONS:
+                        ACTIVE_COL_POSITIONS["tier_roi"] = col_idx
                 elif canonical == "tier_profit":
-                    ACTIVE_COL_POSITIONS["profit"] = col_idx
-                    EXPLICIT_USER_MAPPINGS["profit"] = col_idx
-                elif canonical == "profit":
-                    ACTIVE_COL_POSITIONS["tier_profit"] = col_idx
-                    EXPLICIT_USER_MAPPINGS["tier_profit"] = col_idx
+                    if "profit" not in EXPLICIT_USER_MAPPINGS and "profit" not in ACTIVE_COL_POSITIONS:
+                        ACTIVE_COL_POSITIONS["profit"] = col_idx
                 elif canonical == "base_profit":
-                    if "profit" not in ACTIVE_COL_POSITIONS:
+                    if "profit" not in EXPLICIT_USER_MAPPINGS and "profit" not in ACTIVE_COL_POSITIONS:
                         ACTIVE_COL_POSITIONS["profit"] = col_idx
 
     sync_global_columns()
@@ -577,11 +578,17 @@ def load_column_mappings_from_headers(headers: List[str]) -> Dict[str, int]:
         if canonical and canonical not in saved_explicit_mappings:
             ACTIVE_COL_POSITIONS[canonical] = col_idx
             if canonical == "tier_roi":
-                ACTIVE_COL_POSITIONS["roi"] = col_idx
-            elif canonical == "roi":
-                ACTIVE_COL_POSITIONS["tier_roi"] = col_idx
+                if "roi" not in ACTIVE_COL_POSITIONS and "roi" not in saved_explicit_mappings:
+                    ACTIVE_COL_POSITIONS["roi"] = col_idx
+            elif canonical == "base_roi":
+                if "roi" not in ACTIVE_COL_POSITIONS and "roi" not in saved_explicit_mappings:
+                    ACTIVE_COL_POSITIONS["roi"] = col_idx
             elif canonical == "tier_profit":
-                ACTIVE_COL_POSITIONS["profit"] = col_idx
+                if "profit" not in ACTIVE_COL_POSITIONS and "profit" not in saved_explicit_mappings:
+                    ACTIVE_COL_POSITIONS["profit"] = col_idx
+            elif canonical == "base_profit":
+                if "profit" not in ACTIVE_COL_POSITIONS and "profit" not in saved_explicit_mappings:
+                    ACTIVE_COL_POSITIONS["profit"] = col_idx
 
         # Track metadata for this header column
         col_letter = index_to_col_letter(col_idx)
@@ -713,12 +720,15 @@ def row_to_input_data(row_idx: int, row_values: List[Any]) -> Dict[str, Any]:
         "original_stock_status": get_val(get_col_idx("stock_status")),
         "title": get_val(get_col_idx("title")),
         "weight_lbs": parse_currency_to_float(get_val(get_col_idx("weight"))),
+        "cubic_inches": parse_currency_to_float(get_val(get_col_idx("cubic_inches"))) or 500.0,
         "multiplier": multiplier,
         "current_price": price,
         "cost": cost,
         "source_cost": cost,
         "moq": get_val(get_col_idx("moq")),
         "bsr": get_val(get_col_idx("bsr")),
+        "row_values": row_values,
+        "row_cells": {index_to_col_letter(i): val for i, val in enumerate(row_values, 1)},
     }
 
 
