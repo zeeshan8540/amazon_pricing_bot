@@ -1,4 +1,5 @@
 import os
+import sys
 import re
 import json
 import logging
@@ -76,25 +77,29 @@ FIELD_ALIASES: Dict[str, List[str]] = {
     "moq": ["moq", "minimum order quantity", "min order qty", "min qty"],
     "bsr": ["bsr", "best seller rank", "sales rank"],
     "weight": ["weight lb", "weight (lb)", "weight (lbs)", "weight lbs", "weight", "item weight", "shipping weight", "lb", "lbs"],
+    "cubic_inches": ["cubic inches", "cubic inch", "cu in", "volume", "cube"],
     "price": ["target base price", "base price", "target price", "current price", "price", "sc price", "standard price", "amazon price"],
     "amazon_fee": ["amazon fees", "amazon fee", "referral fee", "fba fee"],
+    "net_revenue": ["remaining price", "net revenue", "net payout", "payout", "amazon payout"],
     "shipping": ["shipping", "shipping cost", "ship cost", "freight"],
     "cost": ["source cost", "cost", "unit cost", "prime cost", "supplier cost", "buy cost", "item cost"],
     "landed_cost": ["landed cost", "total cost", "cost total"],
-    "base_roi": ["base roi", "base roi%", "roi", "roi%", "roi %", "return on investment"],
-    "profit": ["calculated profit", "profit", "net profit", "unit profit"],
-    "margin": ["calculated margin", "margin", "margin %", "margin%", "profit margin", "profit%"],
+    "base_profit": ["base profit", "unit profit", "target profit"],
+    "base_roi": ["base roi", "base roi%", "roi", "roi%", "roi %", "return on investment", "base return on investment"],
+    "profit": ["calculated profit", "profit", "net profit", "unit profit", "base profit"],
+    "margin": ["calculated margin", "margin", "margin %", "margin%", "profit margin", "profit%", "base profit%", "base profit %"],
     "disc": ["disc", "discount", "disc flag", "discount type"],
     "temp_qty": ["temporary quantity", "temporary qty", "temp qty", "qty input", "calculation qty", "qty", "quantity"],
     "temp_price": ["temporary candidate price", "temporary price", "temp price", "discount unit price", "dis unit price", "candidate price", "price input"],
-    "tier_shipping": ["tier shipping", "shipping"],
-    "tier_weight": ["tier weight", "tier lb", "tier lbs"],
-    "tier_revenue": ["tier total price", "total price", "tier revenue"],
+    "tier_shipping": ["quantity shipping", "qty shipping", "shipping on quantity", "tier shipping", "shipping"],
+    "tier_weight": ["lbs on quantity", "lb on quantity", "weight on quantity", "lbs on qty", "weight on qty", "tier weight", "tier lb", "tier lbs"],
+    "tier_revenue": ["price on quantity", "revenue on quantity", "total price on quantity", "price on qty", "revenue on qty", "tier total price", "total price", "tier revenue"],
     "tier_dis_price": ["dis price", "discount price", "tier dis price"],
-    "tier_cost": ["tier cost", "dis cost"],
-    "tier_total_cost": ["tier total cost", "total cost"],
-    "tier_profit": ["tier profit", "profit"],
+    "tier_cost": ["cost on quantity", "buy cost on quantity", "cost on qty", "tier cost", "dis cost"],
+    "tier_total_cost": ["discounts total cost", "discount total cost", "total cost on quantity", "discounts cost", "tier total cost", "total cost"],
+    "tier_profit": ["calculated profit", "tier profit", "discount profit", "discounts profit", "profit"],
     "tier_pct_off": ["%age off", "% age off", "percentage off", "percent off", "% off", "pct off"],
+    "tier_roi": ["calculated roi", "calculated roi%", "tier roi", "tier roi%", "roi %", "roi%"],
     "roi": ["calculated roi", "calculated roi%", "tier roi", "tier roi%", "roi %", "roi%"],
     "tier1_desc": ["tier 1 description", "tier 1 desc", "tier 1 details"],
     "tier1_qty": ["tier 1 quantity", "tier 1 qty"],
@@ -170,17 +175,78 @@ def normalize_field_name(name: str) -> str:
     """Matches any user-defined or sheet header text to a canonical field key."""
     if not name:
         return ""
-    cleaned = re.sub(r'[^a-z0-9]', '', str(name).lower())
+    cleaned = re.sub(r'[^a-z0-9]', '', str(name).lower().replace('%', 'pct'))
     for canonical, aliases in FIELD_ALIASES.items():
         for alias in aliases:
-            if cleaned == re.sub(r'[^a-z0-9]', '', alias.lower()):
+            alias_cleaned = re.sub(r'[^a-z0-9]', '', alias.lower().replace('%', 'pct'))
+            if cleaned == alias_cleaned:
                 return canonical
+
+    # Fallback heuristic containment matching for custom user column naming variations
+    if "tier" in cleaned:
+        tier_m = re.search(r'tier([1-5])(desc|description|detail|qty|quantity|price|roi)', cleaned)
+        if tier_m:
+            num = tier_m.group(1)
+            f_type = tier_m.group(2)
+            if "desc" in f_type or "detail" in f_type:
+                return f"tier{num}_desc"
+            elif "qty" in f_type or "quantity" in f_type:
+                return f"tier{num}_qty"
+            elif "price" in f_type:
+                return f"tier{num}_price"
+            elif "roi" in f_type:
+                return f"tier{num}_roi"
+    if "cubic" in cleaned and ("inch" in cleaned or "in" in cleaned):
+        return "cubic_inches"
+    if "remaining" in cleaned and "price" in cleaned:
+        return "net_revenue"
+    if ("quantity" in cleaned or "qty" in cleaned) and "ship" in cleaned:
+        return "tier_shipping"
+    if ("lb" in cleaned or "weight" in cleaned) and ("qty" in cleaned or "quantity" in cleaned):
+        return "tier_weight"
+    if ("price" in cleaned or "rev" in cleaned) and ("qty" in cleaned or "quantity" in cleaned):
+        return "tier_revenue"
+    if "cost" in cleaned and ("qty" in cleaned or "quantity" in cleaned):
+        return "tier_cost"
+    if "discount" in cleaned and "cost" in cleaned:
+        return "tier_total_cost"
+    if "base" in cleaned and "roi" in cleaned:
+        return "base_roi"
+    if "base" in cleaned and "profit" in cleaned:
+        if "%" in str(name) or "pct" in cleaned or "percent" in cleaned:
+            return "margin"
+        return "base_profit"
+    if ("calc" in cleaned or "tier" in cleaned) and "roi" in cleaned:
+        return "tier_roi"
+    if ("calc" in cleaned or "tier" in cleaned) and "profit" in cleaned:
+        return "tier_profit"
     return ""
 
 
 def get_col_idx(canonical_name: str) -> int:
     """Returns 1-based column index for the canonical field name, or 0 if unmapped."""
-    return ACTIVE_COL_POSITIONS.get(canonical_name, DEFAULT_COL_POSITIONS.get(canonical_name, 0))
+    if canonical_name in ACTIVE_COL_POSITIONS:
+        return ACTIVE_COL_POSITIONS[canonical_name]
+
+    # Semantic aliases and dual linkage
+    if canonical_name == "tier_roi" and "roi" in ACTIVE_COL_POSITIONS:
+        return ACTIVE_COL_POSITIONS["roi"]
+    if canonical_name == "roi" and "tier_roi" in ACTIVE_COL_POSITIONS:
+        return ACTIVE_COL_POSITIONS["tier_roi"]
+    if canonical_name == "profit" and "tier_profit" in ACTIVE_COL_POSITIONS:
+        return ACTIVE_COL_POSITIONS["tier_profit"]
+    if canonical_name == "tier_profit" and "profit" in ACTIVE_COL_POSITIONS:
+        return ACTIVE_COL_POSITIONS["profit"]
+    if canonical_name == "base_profit" and "profit" in ACTIVE_COL_POSITIONS:
+        return ACTIVE_COL_POSITIONS["profit"]
+    if canonical_name == "base_roi" and "roi" in ACTIVE_COL_POSITIONS:
+        return ACTIVE_COL_POSITIONS["roi"]
+
+    # When explicit user mappings are active, do NOT fall back to hardcoded defaults
+    if EXPLICIT_USER_MAPPINGS:
+        return 0
+
+    return DEFAULT_COL_POSITIONS.get(canonical_name, 0)
 
 
 def get_col_letter(canonical_name: str) -> str:
@@ -340,7 +406,8 @@ def load_column_mappings(mappings_input: Any = None) -> Dict[str, int]:
     Loads dynamic column mappings in real time from:
     1. Direct dictionary/list argument
     2. Environment variable MAPPINGS_JSON
-    3. column_mappings.json file in working directory
+    3. column_mappings.json file in working directory or repo root
+    4. desktop-config.json in %APPDATA%\amazon-repricer-distribution
     Supports direct formulas written in Field Name / Custom Identifier or Notes.
     """
     global MAPPED_COLUMNS_INFO, DIRECT_COLUMN_FORMULAS, FORMULA_COLUMNS, EXPLICIT_USER_MAPPINGS
@@ -359,12 +426,32 @@ def load_column_mappings(mappings_input: Any = None) -> Dict[str, int]:
         except Exception as err:
             logger.warning("Failed to parse MAPPINGS_JSON environment variable: %s", err)
 
-    if not raw_mappings and os.path.exists("column_mappings.json"):
-        try:
-            with open("column_mappings.json", "r", encoding="utf-8") as f:
-                raw_mappings = json.load(f)
-        except Exception as err:
-            logger.warning("Failed to read column_mappings.json: %s", err)
+    if not raw_mappings:
+        candidate_paths = [
+            "column_mappings.json",
+            os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "column_mappings.json"),
+        ]
+        # Skip APPDATA desktop-config.json during automated test discovery/execution
+        is_testing = any(tok in " ".join(sys.argv).lower() for tok in ["test", "unittest", "pytest"])
+        if not is_testing:
+            candidate_paths.append(
+                os.path.join(os.getenv("APPDATA", ""), "amazon-repricer-distribution", "desktop-config.json")
+            )
+
+        for cpath in candidate_paths:
+            if cpath and os.path.exists(cpath):
+                try:
+                    with open(cpath, "r", encoding="utf-8") as f:
+                        loaded = json.load(f)
+                        if isinstance(loaded, dict) and "mappings" in loaded:
+                            raw_mappings = loaded["mappings"]
+                        elif isinstance(loaded, (list, dict)):
+                            raw_mappings = loaded
+                        if raw_mappings:
+                            logger.info("Loaded column mappings from %s", cpath)
+                            break
+                except Exception as err:
+                    logger.warning("Failed to read column mappings from %s: %s", cpath, err)
 
     if isinstance(raw_mappings, dict) and "mappings" in raw_mappings:
         raw_mappings = raw_mappings["mappings"]
@@ -398,9 +485,8 @@ def load_column_mappings(mappings_input: Any = None) -> Dict[str, int]:
                 if not text_clean or any(token in text_clean.lower() for token in ["in-app", "custom mapping"]):
                     continue
                 if text_clean.startswith("="):
-                    if not any(token in text_clean.lower() for token in ["in-app", "custom mapping"]):
-                        candidate_formula = text_clean
-                        break
+                    candidate_formula = text_clean
+                    break
                 elif any(op in text_clean for op in ["*", "/", "+", "-"]) and re.search(r'\b[A-Za-z]+\d+\b', text_clean):
                     candidate_formula = f"={text_clean}"
                     break
@@ -422,6 +508,23 @@ def load_column_mappings(mappings_input: Any = None) -> Dict[str, int]:
             if canonical and col_idx > 0:
                 ACTIVE_COL_POSITIONS[canonical] = col_idx
                 EXPLICIT_USER_MAPPINGS[canonical] = col_idx
+
+                # Dual-link semantically coupled keys
+                if canonical == "tier_roi":
+                    ACTIVE_COL_POSITIONS["roi"] = col_idx
+                    EXPLICIT_USER_MAPPINGS["roi"] = col_idx
+                elif canonical == "roi":
+                    ACTIVE_COL_POSITIONS["tier_roi"] = col_idx
+                    EXPLICIT_USER_MAPPINGS["tier_roi"] = col_idx
+                elif canonical == "tier_profit":
+                    ACTIVE_COL_POSITIONS["profit"] = col_idx
+                    EXPLICIT_USER_MAPPINGS["profit"] = col_idx
+                elif canonical == "profit":
+                    ACTIVE_COL_POSITIONS["tier_profit"] = col_idx
+                    EXPLICIT_USER_MAPPINGS["tier_profit"] = col_idx
+                elif canonical == "base_profit":
+                    if "profit" not in ACTIVE_COL_POSITIONS:
+                        ACTIVE_COL_POSITIONS["profit"] = col_idx
 
     sync_global_columns()
 
@@ -453,12 +556,14 @@ def load_column_mappings_from_headers(headers: List[str]) -> Dict[str, int]:
     if not headers or not isinstance(headers, list):
         return dict(ACTIVE_COL_POSITIONS)
 
-    # Save existing in-app user-defined permissions before discovery
+    # Save existing in-app user-defined permissions and explicit mappings
     saved_user_permissions = dict(USER_COLUMN_PERMISSIONS)
+    saved_explicit_mappings = dict(EXPLICIT_USER_MAPPINGS)
 
-    ACTIVE_COL_POSITIONS.clear()
-    MAPPED_COLUMNS_INFO.clear()
-    in_discount_tier_zone = False
+    # If no explicit user mappings exist, clear to discover afresh from sheet
+    if not saved_explicit_mappings:
+        ACTIVE_COL_POSITIONS.clear()
+        MAPPED_COLUMNS_INFO.clear()
 
     for col_idx, raw_header in enumerate(headers, 1):
         if not raw_header:
@@ -468,100 +573,15 @@ def load_column_mappings_from_headers(headers: List[str]) -> Dict[str, int]:
         if not cleaned_str:
             continue
 
-        # Check if we crossed into the discount tier section
-        if cleaned_str in ("disc", "qty", "quantity", "disunitprice", "tempqty", "tempprice"):
-            in_discount_tier_zone = True
-
-        if not in_discount_tier_zone:
-            # Base Qty 1 Section
-            if cleaned_str in ("lb", "weight", "lbs", "weightlbs", "itemweight"):
-                ACTIVE_COL_POSITIONS["weight"] = col_idx
-            elif cleaned_str in ("multiplier", "packmultiplier", "quantitymultiplier", "packsize", "packqty", "unitmultiplier", "multiplierx", "pack", "qtymult", "mult", "bundle", "bundleqty", "bundlesize", "packcount", "units", "packunits", "pk"):
-                ACTIVE_COL_POSITIONS["multiplier"] = col_idx
-            elif cleaned_str in ("price", "baseprice", "targetprice", "scprice", "amazonprice"):
-                ACTIVE_COL_POSITIONS["price"] = col_idx
-            elif cleaned_str in ("amazonfees", "amazonfee", "referralfee", "fees", "fee", "netrevenue", "netpayout", "payout"):
-                if "amazon_fee" not in ACTIVE_COL_POSITIONS:
-                    ACTIVE_COL_POSITIONS["amazon_fee"] = col_idx
-                else:
-                    ACTIVE_COL_POSITIONS["net_revenue"] = col_idx
-            elif cleaned_str in ("shipping", "shippingcost", "shipcost"):
-                ACTIVE_COL_POSITIONS["shipping"] = col_idx
-            elif cleaned_str in ("cost", "unitcost", "sourcecost", "buycost"):
-                ACTIVE_COL_POSITIONS["cost"] = col_idx
-            elif cleaned_str in ("totalcost", "landedcost", "costtotal"):
-                ACTIVE_COL_POSITIONS["landed_cost"] = col_idx
-            elif ("profit" in header_str.lower() and ("%" in header_str or "percent" in header_str)) or cleaned_str in ("margin", "profitmargin", "marginpct"):
-                ACTIVE_COL_POSITIONS["margin"] = col_idx
-            elif cleaned_str in ("profit", "netprofit", "unitprofit"):
+        canonical = normalize_field_name(header_str)
+        if canonical and canonical not in saved_explicit_mappings:
+            ACTIVE_COL_POSITIONS[canonical] = col_idx
+            if canonical == "tier_roi":
+                ACTIVE_COL_POSITIONS["roi"] = col_idx
+            elif canonical == "roi":
+                ACTIVE_COL_POSITIONS["tier_roi"] = col_idx
+            elif canonical == "tier_profit":
                 ACTIVE_COL_POSITIONS["profit"] = col_idx
-            elif cleaned_str in ("roi", "baseroi", "returnoninvestment"):
-                ACTIVE_COL_POSITIONS["base_roi"] = col_idx
-            elif cleaned_str in ("asins", "asin"):
-                ACTIVE_COL_POSITIONS["asin"] = col_idx
-            elif cleaned_str in ("link", "url"):
-                ACTIVE_COL_POSITIONS["link"] = col_idx
-            elif cleaned_str in ("source", "item", "sku", "itemnumber"):
-                ACTIVE_COL_POSITIONS["item_number"] = col_idx
-            elif cleaned_str in ("status", "stock", "stockstatus"):
-                ACTIVE_COL_POSITIONS["stock_status"] = col_idx
-            elif cleaned_str in ("productsname", "name", "title", "productname"):
-                ACTIVE_COL_POSITIONS["title"] = col_idx
-            elif cleaned_str in ("moq", "minorderqty"):
-                ACTIVE_COL_POSITIONS["moq"] = col_idx
-            elif cleaned_str in ("bsr", "salesrank"):
-                ACTIVE_COL_POSITIONS["bsr"] = col_idx
-        else:
-            # Quantity Discount Tier Section
-            if cleaned_str in ("multiplier", "packmultiplier", "quantitymultiplier", "packsize", "packqty", "unitmultiplier", "multiplierx", "pack", "qtymult", "mult", "bundle", "bundleqty", "bundlesize", "packcount", "units", "packunits", "pk"):
-                ACTIVE_COL_POSITIONS["multiplier"] = col_idx
-            else:
-                tier_match = re.search(r'tier\s*([1-5])\s*(desc|description|qty|quantity|price|roi)', header_str.lower())
-                if tier_match:
-                    tier_num = tier_match.group(1)
-                    field_type = tier_match.group(2)
-                    if "desc" in field_type:
-                        role = f"tier{tier_num}_desc"
-                    elif "qty" in field_type:
-                        role = f"tier{tier_num}_qty"
-                    elif "price" in field_type:
-                        role = f"tier{tier_num}_price"
-                    elif "roi" in field_type:
-                        role = f"tier{tier_num}_roi"
-                    ACTIVE_COL_POSITIONS[role] = col_idx
-                elif cleaned_str in ("botrundate", "rundate", "lastrundate", "date"):
-                    ACTIVE_COL_POSITIONS["bot_run_date"] = col_idx
-                elif cleaned_str in ("botruntime", "runtime", "lastruntime", "time"):
-                    ACTIVE_COL_POSITIONS["bot_run_time"] = col_idx
-                elif cleaned_str in ("decisionreason", "decisionstatus", "pricingdecision", "reason"):
-                    ACTIVE_COL_POSITIONS["decision_reason"] = col_idx
-                elif cleaned_str in ("updatedresult", "updateresult", "result", "status", "updatestatus"):
-                    ACTIVE_COL_POSITIONS["updated_result"] = col_idx
-                elif cleaned_str in ("disc", "discount"):
-                    ACTIVE_COL_POSITIONS["disc"] = col_idx
-                elif cleaned_str in ("qty", "quantity", "tempqty"):
-                    ACTIVE_COL_POSITIONS["temp_qty"] = col_idx
-                elif cleaned_str in ("disunitprice", "tempprice", "discountunitprice"):
-                    ACTIVE_COL_POSITIONS["temp_price"] = col_idx
-                elif cleaned_str in ("shipping", "tiershipping"):
-                    ACTIVE_COL_POSITIONS["tier_shipping"] = col_idx
-                elif cleaned_str in ("lb", "lbs", "tierlb", "tierweight"):
-                    ACTIVE_COL_POSITIONS["tier_weight"] = col_idx
-                elif cleaned_str in ("totalprice", "tierrevenue"):
-                    ACTIVE_COL_POSITIONS["tier_revenue"] = col_idx
-                elif cleaned_str in ("disprice", "discountprice", "tierdisprice"):
-                    ACTIVE_COL_POSITIONS["tier_dis_price"] = col_idx
-                elif cleaned_str in ("cost", "tiercost", "discost"):
-                    ACTIVE_COL_POSITIONS["tier_cost"] = col_idx
-                elif cleaned_str in ("totalcost", "tiertotalcost"):
-                    ACTIVE_COL_POSITIONS["tier_total_cost"] = col_idx
-                elif cleaned_str in ("profit", "tierprofit"):
-                    ACTIVE_COL_POSITIONS["tier_profit"] = col_idx
-                elif cleaned_str in ("ageoff", "percentoff", "percentageoff", "pctoff", "off"):
-                    ACTIVE_COL_POSITIONS["tier_pct_off"] = col_idx
-                elif cleaned_str in ("roi", "roi%", "tierroi", "calculatedroi"):
-                    ACTIVE_COL_POSITIONS["roi"] = col_idx
-                    ACTIVE_COL_POSITIONS["tier_roi"] = col_idx
 
         # Track metadata for this header column
         col_letter = index_to_col_letter(col_idx)
@@ -573,28 +593,31 @@ def load_column_mappings_from_headers(headers: List[str]) -> Dict[str, int]:
         else:
             col_permission = "Read Only" if is_formula_col else "Read & Write"
 
-        MAPPED_COLUMNS_INFO.append({
-            "column": col_letter,
-            "col_idx": col_idx,
-            "fieldName": header_str,
-            "permission": col_permission,
-            "notes": "",
-        })
+        existing_info = next((item for item in MAPPED_COLUMNS_INFO if item.get("column") == col_letter), None)
+        if not existing_info:
+            MAPPED_COLUMNS_INFO.append({
+                "column": col_letter,
+                "col_idx": col_idx,
+                "fieldName": header_str,
+                "permission": col_permission,
+                "notes": "",
+            })
         USER_COLUMN_PERMISSIONS[col_letter] = col_permission
         if col_permission.strip().lower() == "read only":
             FORMULA_COLUMNS[col_letter] = header_str or "Read Only"
         if header_str.startswith("="):
             DIRECT_COLUMN_FORMULAS[col_letter] = header_str
 
-    # Re-apply any explicit user in-app column mappings (e.g. from column_mappings.json)
-    for field_key, user_idx in EXPLICIT_USER_MAPPINGS.items():
+    # Re-apply any explicit user in-app column mappings (e.g. from column_mappings.json / desktop-config.json)
+    for field_key, user_idx in saved_explicit_mappings.items():
         if user_idx > 0:
             ACTIVE_COL_POSITIONS[field_key] = user_idx
 
-    # Fall back to default positions only for fields that were neither detected in headers nor explicitly mapped
-    for field_key, default_idx in DEFAULT_COL_POSITIONS.items():
-        if field_key not in ACTIVE_COL_POSITIONS:
-            ACTIVE_COL_POSITIONS[field_key] = default_idx
+    # Fall back to default positions ONLY if absolutely no headers or user mappings were found
+    if not saved_explicit_mappings and not ACTIVE_COL_POSITIONS:
+        for field_key, default_idx in DEFAULT_COL_POSITIONS.items():
+            if field_key not in ACTIVE_COL_POSITIONS:
+                ACTIVE_COL_POSITIONS[field_key] = default_idx
 
     sync_global_columns()
     logger.info("Discovered %d columns from sheet headers (%d recognized semantic fields)", len(headers), len(ACTIVE_COL_POSITIONS))

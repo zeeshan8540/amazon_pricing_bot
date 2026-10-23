@@ -13,7 +13,7 @@ from config.constants import (
     TIER_WRITE_END_COL,
     TIER_WRITE_START_COL,
 )
-from core.sheets.column_map import output_data_to_row_updates, is_column_read_only, get_col_idx, index_to_col_letter
+from core.sheets.column_map import output_data_to_row_updates, is_column_read_only, get_col_idx, index_to_col_letter, get_col_letter, col_letter_to_index
 from typing import Dict, Any, List
 
 logger = logging.getLogger("bot.sheets_writer")
@@ -26,12 +26,17 @@ class SheetsWriter:
     def _validate_range(
         self,
         range_name: str,
-        allowed_start: str = START_WRITE_COL,
-        allowed_end: str = END_WRITE_COL,
+        allowed_start: str = None,
+        allowed_end: str = None,
     ):
         """
         Hard-assert that a single-row write exactly matches its allowlisted range.
+        Defaults to dynamically mapped audit log range.
         """
+        if allowed_start is None:
+            allowed_start = get_col_letter("bot_run_date") or START_WRITE_COL
+        if allowed_end is None:
+            allowed_end = get_col_letter("updated_result") or END_WRITE_COL
         cell_range = range_name.strip().rsplit("!", 1)[-1]
         match = re.fullmatch(
             r"([A-Za-z]+)([1-9]\d*):([A-Za-z]+)([1-9]\d*)",
@@ -83,17 +88,27 @@ class SheetsWriter:
 
     def write_pricing_inputs(self, row_idx: int, qty: int, target_price: float):
         """
-        Writes the quantity to Col X (QTY) and the target price to Col Y (Dis Unit Price)
+        Writes the quantity to Col temp_qty and the target price to Col temp_price
         to trigger Google Sheets live formula recalculations.
         """
+        qty_col = get_col_letter("temp_qty") or PRICING_INPUT_START_COL
+        price_col = get_col_letter("temp_price") or PRICING_INPUT_END_COL
+
         def _do_write():
-            logger.info(f"Writing pricing inputs to row {row_idx}: Qty={qty}, TargetPrice={target_price:.2f}")
-            range_name = f"{PRICING_INPUT_START_COL}{row_idx}:{PRICING_INPUT_END_COL}{row_idx}"
-            self._validate_range(
-                range_name, PRICING_INPUT_START_COL, PRICING_INPUT_END_COL
-            )
-            # One API call prevents formulas from observing a half-updated pair.
-            self.sheet.update(range_name, [[qty, target_price]])
+            logger.info(f"Writing pricing inputs to row {row_idx}: Qty={qty} (Col {qty_col}), TargetPrice={target_price:.2f} (Col {price_col})")
+            if col_letter_to_index(price_col) == col_letter_to_index(qty_col) + 1:
+                range_name = f"{qty_col}{row_idx}:{price_col}{row_idx}"
+                self._validate_range(range_name, qty_col, price_col)
+                self.sheet.update(range_name, [[qty, target_price]])
+            else:
+                qty_range = f"{qty_col}{row_idx}:{qty_col}{row_idx}"
+                price_range = f"{price_col}{row_idx}:{price_col}{row_idx}"
+                self._validate_range(qty_range, qty_col, qty_col)
+                self._validate_range(price_range, price_col, price_col)
+                self.sheet.batch_update([
+                    {"range": qty_range, "values": [[qty]]},
+                    {"range": price_range, "values": [[target_price]]},
+                ])
 
         try:
             self._retry_api_call(_do_write)
@@ -102,15 +117,21 @@ class SheetsWriter:
             raise
 
     def write_stock_status(self, row_idx: int, status: str):
-        """Write only the authorized stock-status cell in column I."""
+        """Write only the authorized stock-status cell in active stock column."""
         value = str(status or "").strip()
         allowed = {"", "out of stock", "not listed", "buybox", "discounts", "random"}
         if value.casefold() not in allowed:
             raise ValueError(f"Unauthorized stock status value: {value!r}")
-        range_name = f"{STOCK_STATUS_COL}{row_idx}:{STOCK_STATUS_COL}{row_idx}"
-        self._validate_range(range_name, STOCK_STATUS_COL, STOCK_STATUS_COL)
-        logger.info("Writing stock status to row %s: %r", row_idx, value)
-        self.sheet.update(range_name, [[value]])
+        stock_col = get_col_letter("stock_status") or STOCK_STATUS_COL
+        if is_column_read_only(stock_col) or is_column_read_only("stock_status"):
+            logger.info("Row %s: Stock status column (%s) is Read Only; skipping write_stock_status.", row_idx, stock_col)
+            return
+        range_name = f"{stock_col}{row_idx}:{stock_col}{row_idx}"
+        self._validate_range(range_name, stock_col, stock_col)
+        logger.info("Writing stock status to row %s Column %s: %r", row_idx, stock_col, value)
+        def _do_write():
+            self.sheet.update(range_name, [[value]])
+        self._retry_api_call(_do_write)
 
     def write_source_metrics(self, row_idx: int, weight_lbs: float, cost: float):
         """Write SPR-derived pack weight to M and pack cost to R only."""
@@ -155,13 +176,19 @@ class SheetsWriter:
         self._retry_api_call(_do_write)
 
     def write_base_price(self, row_idx: int, price: float):
-        """Write the ROI-tested base price to column N only."""
+        """Write the ROI-tested base price to active price column."""
         if price <= 0:
             raise ValueError("Base price must be positive")
-        range_name = f"{BASE_PRICE_COL}{row_idx}:{BASE_PRICE_COL}{row_idx}"
-        self._validate_range(range_name, BASE_PRICE_COL, BASE_PRICE_COL)
-        logger.info("Writing base price to row %s: $%.2f", row_idx, price)
-        self.sheet.update(range_name, [[round(float(price), 2)]])
+        price_col = get_col_letter("price") or BASE_PRICE_COL
+        if is_column_read_only(price_col) or is_column_read_only("price"):
+            logger.info("Row %s: Price column (%s) is Read Only; skipping write_base_price.", row_idx, price_col)
+            return
+        range_name = f"{price_col}{row_idx}:{price_col}{row_idx}"
+        self._validate_range(range_name, price_col, price_col)
+        logger.info("Writing base price to row %s Column %s: $%.2f", row_idx, price_col, price)
+        def _do_write():
+            self.sheet.update(range_name, [[round(float(price), 2)]])
+        self._retry_api_call(_do_write)
 
     def write_roi_base_price_formula(self, row_idx: int) -> str:
         """Write the fixed ROI formula to N, changing only its S-row reference."""
@@ -212,11 +239,11 @@ class SheetsWriter:
             else:
                 formatted_values.append(str(v))
                 
-        range_name = f"{TIER_WRITE_START_COL}{row_idx}:{TIER_WRITE_END_COL}{row_idx}"
+        start_col = get_col_letter("tier1_desc") or TIER_WRITE_START_COL
+        end_col = get_col_letter("tier5_roi") or TIER_WRITE_END_COL
+        range_name = f"{start_col}{row_idx}:{end_col}{row_idx}"
         def _do_write():
-            self._validate_range(
-                range_name, TIER_WRITE_START_COL, TIER_WRITE_END_COL
-            )
+            self._validate_range(range_name, start_col, end_col)
             populated = min(len(tiers_data), 5)
             logger.info(
                 f"Writing {populated} collected offer tier(s) to row {row_idx} "
@@ -235,8 +262,10 @@ class SheetsWriter:
         """
         Writes run date, time, decision status, and Updated/Not Updated to BC:BF.
         """
-        range_name = f"{START_WRITE_COL}{row_idx}:{END_WRITE_COL}{row_idx}"
-        self._validate_range(range_name)
+        start_col = get_col_letter("bot_run_date") or START_WRITE_COL
+        end_col = get_col_letter("updated_result") or END_WRITE_COL
+        range_name = f"{start_col}{row_idx}:{end_col}{row_idx}"
+        self._validate_range(range_name, start_col, end_col)
         row_values = output_data_to_row_updates(output_data)
 
         def _do_write():
@@ -261,10 +290,12 @@ class SheetsWriter:
         for update in updates:
             row_idx = update["row_idx"]
             output_data = update["output_data"]
-            range_name = f"{START_WRITE_COL}{row_idx}:{END_WRITE_COL}{row_idx}"
+            start_col = get_col_letter("bot_run_date") or START_WRITE_COL
+            end_col = get_col_letter("updated_result") or END_WRITE_COL
+            range_name = f"{start_col}{row_idx}:{end_col}{row_idx}"
             
             # Enforce range safety checks
-            self._validate_range(range_name)
+            self._validate_range(range_name, start_col, end_col)
             
             row_values = output_data_to_row_updates(output_data)
             batch_data.append({
@@ -373,13 +404,17 @@ class SheetsWriter:
                 round(v, 2) if isinstance(v, float) else (v if isinstance(v, int) else str(v))
                 for v in row_values
             ]
-            range_aibb = f"{TIER_WRITE_START_COL}{row_idx}:{TIER_WRITE_END_COL}{row_idx}"
-            self._validate_range(range_aibb, TIER_WRITE_START_COL, TIER_WRITE_END_COL)
+            tier_start = get_col_letter("tier1_desc") or TIER_WRITE_START_COL
+            tier_end = get_col_letter("tier5_roi") or TIER_WRITE_END_COL
+            range_aibb = f"{tier_start}{row_idx}:{tier_end}{row_idx}"
+            self._validate_range(range_aibb, tier_start, tier_end)
             payload.append({"range": range_aibb, "values": [formatted_values]})
 
         # 5. Range BC:BF (Run Date, Time, Reason, Update Status)
-        range_bcbf = f"{START_WRITE_COL}{row_idx}:{END_WRITE_COL}{row_idx}"
-        self._validate_range(range_bcbf, START_WRITE_COL, END_WRITE_COL)
+        audit_start = get_col_letter("bot_run_date") or START_WRITE_COL
+        audit_end = get_col_letter("updated_result") or END_WRITE_COL
+        range_bcbf = f"{audit_start}{row_idx}:{audit_end}{row_idx}"
+        self._validate_range(range_bcbf, audit_start, audit_end)
         log_values = output_data_to_row_updates(output_data)
         payload.append({"range": range_bcbf, "values": [log_values]})
 
