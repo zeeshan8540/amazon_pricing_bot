@@ -152,10 +152,12 @@ def clean_excel_formula(formula: str) -> str:
     expr = str(formula).strip()
     if expr.startswith("="):
         expr = expr[1:].strip()
+    # Remove absolute reference dollar signs ($Q$4 -> Q4, $Q -> Q)
+    expr = expr.replace('$', '')
     # Strip row numbers attached to column letters (e.g. S1282 -> S, AC1282 -> AC, Q1282 -> Q)
-    expr = re.sub(r'([A-Za-z]+)\d+', r'\1', expr)
+    expr = re.sub(r'([A-Za-z]+)\d+', lambda m: m.group(1).upper(), expr)
     # Convert percentages e.g. 15% -> (15/100.0) or 0.15 for Python eval compatibility
-    expr = re.sub(r'(\d+(?:\.\d+)?)%', r'(/100.0)', expr)
+    expr = re.sub(r'(\d+(?:\.\d+)?)%', r'(\1/100.0)', expr)
     return expr
 
 def evaluate_universal_sheet_row(
@@ -220,25 +222,21 @@ def evaluate_universal_sheet_row(
             scope[str(k).upper()] = float(v)
             scope[str(k).lower()] = float(v)
         else:
+            scope[str(k).upper()] = v
+            scope[str(k).lower()] = v
             scope[str(k)] = v
 
     cleaned_formulas: Dict[str, str] = {}
     for col, f_str in (formulas_by_col or {}).items():
         if not f_str or not isinstance(f_str, str):
             continue
+        col_str = str(col).strip()
+        # Only process actual spreadsheet column letters (A-Z, AA-ZZ)
+        if not re.fullmatch(r'[A-Za-z]{1,3}', col_str):
+            continue
         cleaned = clean_excel_formula(f_str)
         if cleaned:
-            col_letter = re.sub(r'[^A-Za-z]', '', str(col)).upper()
-            if col_letter:
-                cleaned_formulas[col_letter] = cleaned
-
-    # Pop columns that have explicit formulas from scope so formulas always take precedence over defaults
-    fallback_defaults = {}
-    for col_letter in cleaned_formulas:
-        if col_letter in scope:
-            fallback_defaults[col_letter] = scope.pop(col_letter)
-        if col_letter.lower() in scope:
-            scope.pop(col_letter.lower())
+            cleaned_formulas[col_str.upper()] = cleaned
 
     # Iterative topological DAG relaxation solver
     for pass_num in range(max_passes):
@@ -258,12 +256,6 @@ def evaluate_universal_sheet_row(
                 pass
         if not changed:
             break
-
-    # Restore fallback defaults for any formula columns that could not be evaluated
-    for col_letter, def_val in fallback_defaults.items():
-        if col_letter not in scope:
-            scope[col_letter] = def_val
-            scope[col_letter.lower()] = def_val
 
     return scope
 
@@ -341,6 +333,31 @@ def evaluate_sheet_formula(formula: str, context: Dict[str, Any], default_val: f
         if col_k and str(col_k).upper() not in col_map and isinstance(col_v, (int, float)):
             col_map[str(col_k).upper()] = float(col_v)
 
+    # Universal semantic mappings for quantity tier columns
+    for role_name in ("tier_profit", "profit"):
+        let = get_col_letter(role_name)
+        if let: col_map[let.upper()] = context.get("tier_profit", context.get("profit", revenue * (1.0 - fee_pct) - total_landed))
+    for role_name in ("tier_total_cost", "total_cost", "landed_cost"):
+        let = get_col_letter(role_name)
+        if let: col_map[let.upper()] = context.get("tier_total_cost", context.get("total_cost", total_landed))
+    for role_name in ("tier_cost", "total_buy_cost"):
+        let = get_col_letter(role_name)
+        if let: col_map[let.upper()] = context.get("tier_cost", context.get("total_buy_cost", cost * qty))
+    for role_name in ("tier_shipping", "shipping"):
+        let = get_col_letter(role_name)
+        if let: col_map[let.upper()] = context.get("tier_shipping", shipping)
+    for role_name in ("tier_revenue", "total_price"):
+        let = get_col_letter(role_name)
+        if let: col_map[let.upper()] = context.get("tier_revenue", context.get("total_price", revenue))
+    for role_name in ("tier_dis_price", "dis_price"):
+        let = get_col_letter(role_name)
+        if let: col_map[let.upper()] = context.get("tier_dis_price", context.get("dis_price", revenue))
+
+    # Ensure lowercase equivalents exist for all mapped column letters
+    for k, v in list(col_map.items()):
+        col_map[str(k).lower()] = v
+        col_map[str(k).upper()] = v
+
     # Universal semantic variables available directly to formulas
     col_map["price"] = price
     col_map["cost"] = cost
@@ -388,6 +405,14 @@ def calculate_shipping_cost(weight_lbs: float, unit_cost: float) -> float:
             "N": weight, "M": weight, "AB": weight,
             "S": cost, "R": cost, "AE": cost,
         }
+        wt_col = get_col_letter("weight")
+        cost_col = get_col_letter("cost")
+        tier_wt_col = get_col_letter("tier_weight")
+        tier_cost_col = get_col_letter("tier_cost")
+        if wt_col: ctx[wt_col.upper()] = weight; ctx[wt_col.lower()] = weight
+        if cost_col: ctx[cost_col.upper()] = cost; ctx[cost_col.lower()] = cost
+        if tier_wt_col: ctx[tier_wt_col.upper()] = weight; ctx[tier_wt_col.lower()] = weight
+        if tier_cost_col: ctx[tier_cost_col.upper()] = cost; ctx[tier_cost_col.lower()] = cost
         val = evaluate_sheet_formula(shipping_formula, ctx, default_val=0.0)
         if val > 0:
             return val
@@ -429,7 +454,7 @@ def calculate_pricing_metrics(prime_cost: float, current_sc_price: float, weight
     shipping_col = get_col_letter("shipping") or "Q"
     landed_cost_col = get_col_letter("landed_cost") or "S"
     profit_col = get_col_letter("profit") or "T"
-    base_roi_col = get_col_letter("base_roi") or "U"
+    base_roi_col = get_col_letter("base_roi") or get_col_letter("roi") or "U"
     margin_col = get_col_letter("margin") or "V"
 
     base_price_formula = formulas.get(f"{price_col}_base_price") or formulas.get("base_price_formula") or formulas.get(price_col, "")
@@ -581,7 +606,7 @@ def calculate_quantity_tier_roi(
     tier_tc_col = get_col_letter("tier_total_cost")
     tier_prof_col = get_col_letter("tier_profit")
     tier_off_col = get_col_letter("tier_pct_off")
-    tier_roi_col = get_col_letter("tier_roi") or get_col_letter("roi")
+    tier_roi_col = get_col_letter("tier_roi") or get_col_letter("roi") or get_col_letter("base_roi")
     profit_col = get_col_letter("profit") or tier_prof_col
     margin_col = get_col_letter("margin")
 
@@ -715,14 +740,29 @@ def calculate_quantity_tier_roi(
         if eval_tc > 0:
             tier_total_landed_cost = eval_tc
 
-    tier_roi_formula = formulas.get(f"{tier_roi_col}_tier_roi") or formulas.get("tier_roi_formula") or formulas.get(tier_roi_col, "")
-    profit_formula = formulas.get(f"{tier_prof_col}_profit") or formulas.get("profit_formula") or formulas.get(tier_prof_col, "")
-    margin_formula = formulas.get(f"{margin_col}_margin") or formulas.get("margin_formula") or formulas.get(margin_col, "")
+    tier_roi_formula = (
+        formulas.get(f"{tier_roi_col}_tier_roi")
+        or formulas.get("tier_roi_formula")
+        or (formulas.get(tier_roi_col) if tier_roi_col else "")
+        or formulas.get("roi", "")
+    )
+    profit_formula = (
+        formulas.get(f"{tier_prof_col}_tier_profit")
+        or formulas.get(f"{tier_prof_col}_profit")
+        or formulas.get("tier_profit_formula")
+        or formulas.get("profit_formula")
+        or (formulas.get(tier_prof_col) if tier_prof_col else "")
+    )
+    margin_formula = (
+        formulas.get(f"{margin_col}_margin")
+        or formulas.get("margin_formula")
+        or (formulas.get(margin_col) if margin_col else "")
+    )
 
     # Profit
     if tier_prof_col and tier_prof_col in evaluated_row and tier_prof_col != "A":
         tier_profit = evaluated_row[tier_prof_col]
-    elif profit_formula and "ac" not in profit_formula.lower():
+    elif profit_formula:
         tier_profit = evaluate_sheet_formula(profit_formula, eval_ctx, default_val=(total_revenue * (1.0 - fee_pct)) - tier_total_landed_cost)
     else:
         tier_profit = (total_revenue * (1.0 - fee_pct)) - tier_total_landed_cost
@@ -735,21 +775,16 @@ def calculate_quantity_tier_roi(
     else:
         tier_margin_pct = (tier_profit / total_revenue * 100.0) if total_revenue > 0 else 0.0
 
-    # True ROI % calculated directly from profit and landed cost
+    # True ROI % calculated directly from profit and landed cost baseline
     calc_roi_pct = (tier_profit / tier_total_landed_cost * 100.0) if tier_total_landed_cost > 0 else 0.0
 
-    # Guard against tier_roi_col accidentally pointing to %age OFF (Col AH)
-    if tier_roi_col == tier_off_col or tier_roi_col == "AH":
-        tier_roi_col = "AI" if "AI" in evaluated_row else ("BC" if "BC" in evaluated_row else "")
+    # Guard against explicit column collision where tier_roi was mapped to the exact same column as tier_pct_off
+    is_col_collision = bool(tier_roi_col and tier_off_col and tier_roi_col == tier_off_col)
 
     raw_tier_roi = None
-    if tier_roi_col and tier_roi_col in evaluated_row and tier_roi_col != "A":
+    if not is_col_collision and tier_roi_col and tier_roi_col in evaluated_row and tier_roi_col != "A":
         raw_tier_roi = evaluated_row[tier_roi_col]
-    elif "AI" in evaluated_row:
-        raw_tier_roi = evaluated_row["AI"]
-    elif "BC" in evaluated_row:
-        raw_tier_roi = evaluated_row["BC"]
-    elif tier_roi_formula and "ac" not in tier_roi_formula.lower() and "-" not in tier_roi_formula:
+    elif tier_roi_formula:
         raw_tier_roi = evaluate_sheet_formula(tier_roi_formula, eval_ctx, default_val=calc_roi_pct / 100.0)
 
     if raw_tier_roi is not None:
@@ -759,15 +794,6 @@ def calculate_quantity_tier_roi(
     else:
         tier_roi_pct = calc_roi_pct
 
-    # Critical guard: Tier ROI should always represent profit / landed cost.
-    # If the sheet cell evaluated to %age OFF or an unrelated formula deviating > 20% from profit/cost baseline,
-    # use the exact profit/cost baseline.
-    if abs(tier_roi_pct - calc_roi_pct) > 20.0:
-        logger.warning(
-            "Calculated Tier ROI %.2f%% deviated from profit/cost baseline %.2f%% (profit=%.2f, cost=%.2f); using baseline.",
-            tier_roi_pct, calc_roi_pct, tier_profit, tier_total_landed_cost,
-        )
-        tier_roi_pct = calc_roi_pct
 
     # %age OFF
     tier_pct_off = 0.0

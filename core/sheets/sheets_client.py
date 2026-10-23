@@ -559,7 +559,7 @@ class SheetsClient:
         base_ship_col = index_to_col_letter(get_col_idx("shipping"))
         base_landed_col = index_to_col_letter(get_col_idx("landed_cost") or (get_col_idx("cost") + 1))
         base_profit_col = index_to_col_letter(get_col_idx("profit"))
-        base_roi_col = index_to_col_letter(get_col_idx("base_roi"))
+        base_roi_col = index_to_col_letter(get_col_idx("base_roi") or get_col_idx("roi"))
         base_margin_col = index_to_col_letter(get_col_idx("margin"))
 
         # Quantity Discount Tier columns (dynamically resolved)
@@ -572,7 +572,7 @@ class SheetsClient:
         tier_total_cost_col = index_to_col_letter(get_col_idx("tier_total_cost"))
         tier_profit_col = index_to_col_letter(get_col_idx("tier_profit"))
         tier_pct_off_col = index_to_col_letter(get_col_idx("tier_pct_off"))
-        tier_roi_col = index_to_col_letter(get_col_idx("roi"))
+        tier_roi_col = index_to_col_letter(get_col_idx("tier_roi") or get_col_idx("roi") or get_col_idx("base_roi"))
 
         target_roi_pct = getattr(settings, "TARGET_ROI", 2.0)
         referral_fee_pct = getattr(settings, "AMAZON_REFERRAL_FEE_PCT", 15.0)
@@ -613,10 +613,10 @@ class SheetsClient:
                                 elif col_char == base_landed_col:
                                     formulas[f"{base_landed_col}_landed_cost"] = val_str
                                     formulas["landed_cost_formula"] = val_str
-                                elif col_char == tier_pct_off_col or ("ac" in val_str.lower() and "ad" in val_str.lower() and "-" in val_str):
+                                elif col_char == tier_pct_off_col:
                                     formulas[f"{col_char}_tier_pct_off"] = val_str
                                     formulas["tier_pct_off_formula"] = val_str
-                                elif col_char == tier_roi_col or ("ag" in val_str.lower() and "af" in val_str.lower() and "/" in val_str):
+                                elif col_char == tier_roi_col:
                                     formulas[f"{col_char}_tier_roi"] = val_str
                                     formulas["tier_roi_formula"] = val_str
                                 elif col_char == base_profit_col:

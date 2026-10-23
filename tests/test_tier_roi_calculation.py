@@ -77,5 +77,46 @@ class TestTierRoiCalculation(unittest.TestCase):
         self.assertAlmostEqual(m["computed_roi_pct"], -1.36, places=1)
         self.assertNotEqual(m["computed_roi_pct"], m["tier_pct_off"])
 
+    def test_new_sheet_formula_with_percentage_and_arbitrary_columns(self):
+        # Test new sheet with different columns and explicit 15% referral fee in formula
+        custom_formulas = {
+            'K': '=J100*(1-15%)-L100',       # Profit formula with 15%
+            'M': '=K100/L100',               # ROI formula in Col M
+            'tier_roi_formula': '=K100/L100',
+        }
+        update_sheet_formulas(custom_formulas)
+        ACTIVE_COL_POSITIONS["tier_profit"] = 11  # Col K
+        ACTIVE_COL_POSITIONS["tier_total_cost"] = 12  # Col L
+        ACTIVE_COL_POSITIONS["roi"] = 13  # Col M
+        ACTIVE_COL_POSITIONS["tier_roi"] = 13  # Col M
+        ACTIVE_COL_POSITIONS["tier_revenue"] = 10  # Col J
+        ACTIVE_COL_POSITIONS["tier_dis_price"] = 10  # Col J
+
+        # Qty 2, Price $50, Cost $20, Weight 1.0 lb
+        # J = 100, Total Cost = 40 + shipping(10.99) = 50.99
+        # Profit K = 100*(1-0.15) - 50.99 = 85 - 50.99 = 34.01
+        # ROI M = 34.01 / 50.99 = 66.70%
+        m = calculate_quantity_tier_roi(unit_selling_price=50.0, unit_buy_cost=20.0, weight_lbs=1.0, quantity=2)
+        self.assertAlmostEqual(m["computed_roi_pct"], 66.70, places=1)
+        self.assertEqual(m["tier_profit"], 34.01)
+
+    def test_new_sheet_preserves_large_deviation_sheet_formula(self):
+        # Tests that sheet formula is strictly trusted even when deviating > 20% from profit/cost
+        custom_formulas = {
+            'M': '=(J100-L100)/L100',  # Simplified margin formula yielding high ROI
+            'tier_roi_formula': '=(J100-L100)/L100',
+        }
+        update_sheet_formulas(custom_formulas)
+        ACTIVE_COL_POSITIONS["roi"] = 13  # Col M
+        ACTIVE_COL_POSITIONS["tier_roi"] = 13
+        ACTIVE_COL_POSITIONS["tier_revenue"] = 10  # Col J
+        ACTIVE_COL_POSITIONS["tier_dis_price"] = 10
+        ACTIVE_COL_POSITIONS["tier_total_cost"] = 12  # Col L
+
+        m = calculate_quantity_tier_roi(unit_selling_price=50.0, unit_buy_cost=20.0, weight_lbs=1.0, quantity=2)
+        # Revenue J = 100, Landed L = 50.99 -> (100 - 50.99) / 50.99 = 96.12%
+        # Must preserve 96.12% and NOT clamp or override to baseline!
+        self.assertAlmostEqual(m["computed_roi_pct"], 96.12, places=1)
+
 if __name__ == "__main__":
     unittest.main()
