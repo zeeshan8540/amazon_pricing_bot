@@ -967,9 +967,11 @@ class BusinessPrimeScraper:
 
     def is_continue_shopping_page(self) -> bool:
         """
-        Determines whether the current page is Amazon's 'Continue shopping' interstitial/captcha screen.
-        Matches the exact interstitial showing 'Click the button below to continue shopping'
-        and a yellow 'Continue shopping' button.
+        Determines whether the current page is Amazon's 'Continue shopping' interstitial/challenge screen.
+        Matches:
+          1. The new challenge interstitial: 'Check the box to continue' / 'I am human' with 'Continue shopping' button.
+          2. The classic interstitial: 'Click the button below to continue shopping'.
+          3. Any challenge page containing 'continue shopping' along with challenge indicators ('check the box', 'i am human', 'click the button').
         """
         try:
             body_text = (self.driver.find_element(By.TAG_NAME, "body").text or "").lower()
@@ -979,15 +981,26 @@ class BusinessPrimeScraper:
             except Exception:
                 body_text = ""
 
-        # Primary check: exact phrase from Amazon's notice box
+        if not body_text:
+            return False
+
+        # 1. New Amazon Challenge: "Check the box to continue" or "I am human"
+        if "check the box to continue" in body_text or ("i am human" in body_text and "continue shopping" in body_text):
+            return True
+
+        if "check the box to continue" in body_text or "i am human" in body_text:
+            return True
+
+        # 2. Classic Amazon interstitial: exact phrase from Amazon's notice box
         if "click the button below to continue shopping" in body_text:
             return True
 
-        # Secondary check: 'continue shopping' button on a minimal challenge page
-        if "continue shopping" in body_text and (
-            "click the button" in body_text or len(body_text) < 2500
-        ):
-            return True
+        # 3. Secondary check: 'continue shopping' with challenge indicators or short challenge page
+        if "continue shopping" in body_text:
+            if any(k in body_text for k in ["check the box", "i am human", "click the button", "robot", "automated access", "characters"]):
+                return True
+            if len(body_text) < 2500:
+                return True
 
         return False
 
@@ -1047,12 +1060,180 @@ class BusinessPrimeScraper:
             pass
         return None
 
+    def _check_i_am_human_checkbox(self) -> bool:
+        """
+        Locates and checks the 'I am human' checkbox on Amazon's challenge screen.
+        Handles native checkboxes, custom checkbox elements, labels, and iframes.
+        """
+        logger.info("Checking for 'I am human' checkbox on Amazon challenge screen...")
+        js_check_script = """
+        (function() {
+            function triggerCheck(el) {
+                if (!el) return false;
+                try { el.focus(); } catch (e) {}
+                const events = ['mouseover', 'mouseenter', 'mousedown', 'mouseup', 'click'];
+                for (const ev of events) {
+                    try {
+                        el.dispatchEvent(new MouseEvent(ev, { bubbles: true, cancelable: true, view: window }));
+                    } catch (e) {}
+                }
+                if (el.tagName === 'INPUT' && el.type === 'checkbox') {
+                    if (!el.checked) {
+                        try {
+                            el.checked = true;
+                            el.dispatchEvent(new Event('change', { bubbles: true }));
+                            el.dispatchEvent(new Event('input', { bubbles: true }));
+                        } catch (e) {}
+                    }
+                } else if (el.getAttribute('role') === 'checkbox') {
+                    try {
+                        el.setAttribute('aria-checked', 'true');
+                        el.dispatchEvent(new Event('change', { bubbles: true }));
+                    } catch (e) {}
+                }
+                return true;
+            }
+
+            // 1. Direct search for checkbox near 'I am human' text
+            const textNodes = document.querySelectorAll("label, span, div, p, b, strong, a");
+            for (const el of textNodes) {
+                const txt = (el.textContent || '').trim().toLowerCase();
+                if (txt === 'i am human' || txt.includes('i am human') || txt.includes('am human')) {
+                    const label = el.closest('label');
+                    if (label) {
+                        const targetId = label.getAttribute('for');
+                        if (targetId) {
+                            const inp = document.getElementById(targetId);
+                            if (inp && !inp.checked) {
+                                triggerCheck(inp);
+                                return "checked_label_for_input";
+                            }
+                        }
+                        const inpInside = label.querySelector("input[type='checkbox'], input, [role='checkbox']");
+                        if (inpInside) {
+                            triggerCheck(inpInside);
+                            return "checked_input_in_label";
+                        }
+                        triggerCheck(label);
+                        return "clicked_label";
+                    }
+
+                    const container = el.closest("div, form, li, section") || el.parentElement;
+                    if (container) {
+                        const cb = container.querySelector("input[type='checkbox'], [role='checkbox'], .a-checkbox input");
+                        if (cb) {
+                            triggerCheck(cb);
+                            return "checked_container_cb";
+                        }
+                    }
+                    triggerCheck(el);
+                    return "clicked_human_el";
+                }
+            }
+
+            // 2. Any unchecked checkbox on the interstitial challenge page
+            const cbs = document.querySelectorAll("input[type='checkbox'], [role='checkbox']");
+            for (const cb of cbs) {
+                const isChecked = cb.checked || cb.getAttribute('aria-checked') === 'true';
+                if (!isChecked) {
+                    triggerCheck(cb);
+                    return "checked_page_checkbox";
+                }
+            }
+
+            // 3. Search inside iframes
+            const iframes = document.querySelectorAll("iframe");
+            for (let i = 0; i < iframes.length; i++) {
+                try {
+                    const idoc = iframes[i].contentDocument || iframes[i].contentWindow.document;
+                    if (idoc) {
+                        const icb = idoc.querySelector("input[type='checkbox'], [role='checkbox']");
+                        if (icb && (!icb.checked && icb.getAttribute('aria-checked') !== 'true')) {
+                            triggerCheck(icb);
+                            return "checked_iframe_checkbox_" + i;
+                        }
+                        const iEls = idoc.querySelectorAll("label, span, div");
+                        for (const iel of iEls) {
+                            if ((iel.textContent || '').toLowerCase().includes('human')) {
+                                triggerCheck(iel);
+                                return "clicked_iframe_human_" + i;
+                            }
+                        }
+                    }
+                } catch (e) {}
+            }
+
+            return null;
+        })();
+        """
+        try:
+            res = self.driver.execute_script(js_check_script)
+            if res:
+                logger.info(f"Successfully checked 'I am human' checkbox via JavaScript: {res}")
+                return True
+        except Exception as e:
+            logger.debug(f"JS check 'I am human' exception: {e}")
+
+        # Selenium fallback:
+        xpaths = [
+            "//input[@type='checkbox']",
+            "//*[@role='checkbox']",
+            "//label[contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'human')]",
+            "//*[contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'i am human')]",
+            "//*[contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'i am human')]/preceding::input[@type='checkbox'][1]",
+            "//*[contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'i am human')]/ancestor::label",
+            "//*[contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'check the box')]/following::input[@type='checkbox'][1]",
+        ]
+        for xp in xpaths:
+            try:
+                elements = self.driver.find_elements(By.XPATH, xp)
+                for el in elements:
+                    if el.is_displayed():
+                        try:
+                            self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", el)
+                            time.sleep(0.1)
+                            self.driver.execute_script("arguments[0].click();", el)
+                            logger.info(f"Checked 'I am human' via arguments[0].click() with XPath: {xp}")
+                            return True
+                        except Exception:
+                            el.click()
+                            logger.info(f"Checked 'I am human' via native click() with XPath: {xp}")
+                            return True
+            except Exception:
+                continue
+
+        # Check inside iframes via Selenium frame switching
+        try:
+            iframes = self.driver.find_elements(By.TAG_NAME, "iframe")
+            for idx, frame in enumerate(iframes):
+                try:
+                    self.driver.switch_to.frame(frame)
+                    cb_elements = self.driver.find_elements(By.CSS_SELECTOR, "input[type='checkbox'], [role='checkbox'], label")
+                    for cb in cb_elements:
+                        if cb.is_displayed():
+                            self.driver.execute_script("arguments[0].click();", cb)
+                            logger.info(f"Checked 'I am human' inside iframe {idx}")
+                            self.driver.switch_to.default_content()
+                            return True
+                    self.driver.switch_to.default_content()
+                except Exception:
+                    self.driver.switch_to.default_content()
+        except Exception:
+            pass
+
+        return False
+
     def _click_continue_shopping_button(self) -> bool:
         """
         Robustly clicks the 'Continue shopping' button or submits its form.
+        First checks the 'I am human' checkbox if present.
         Tries JavaScript targeted clicking/form submission first, followed by Selenium clicks.
         """
-        logger.info("Attempting to click 'Continue shopping' button on Amazon interstitial...")
+        logger.info("Attempting to handle challenge: checking 'I am human' box and clicking 'Continue shopping'...")
+        # Step 1: Ensure 'I am human' checkbox is checked!
+        self._check_i_am_human_checkbox()
+        time.sleep(0.8)
+
         js_click_script = """
         (function() {
             // 1. Check for submit button or input inside form
@@ -1065,28 +1246,42 @@ class BusinessPrimeScraper:
                 } catch (e) {}
             }
 
+            // Helper to enable button and click it
+            function enableAndClick(btn) {
+                if (!btn) return false;
+                try {
+                    btn.removeAttribute('disabled');
+                    btn.disabled = false;
+                    btn.classList.remove('a-button-disabled', 'disabled');
+                    if (btn.tagName === 'A') {
+                        btn.removeAttribute('target');
+                        btn.target = '_self';
+                    }
+                    btn.focus();
+                    btn.click();
+                    return true;
+                } catch (e) {
+                    return false;
+                }
+            }
+
             // 2. Elements with text containing 'continue shopping'
-            const allEls = document.querySelectorAll("button, a, input, [role='button'], .a-button, span.a-button-inner, span");
+            const allEls = document.querySelectorAll("button, a, input, [role='button'], .a-button, span.a-button-inner, span, div");
             for (const el of allEls) {
                 const txt = (el.textContent || el.value || el.getAttribute('aria-label') || '').trim().toLowerCase();
                 if (txt === 'continue shopping' || txt.includes('continue shopping')) {
                     const form = el.closest('form');
-                    const btn = el.closest('button, a, [role="button"]') ||
+                    const btn = el.closest('button, a, [role="button"], input') ||
                                 el.querySelector('button, input, a') ||
                                 (form ? form.querySelector('input[type="submit"], button, .a-button-input') : null) ||
                                 el;
-                    try {
-                        if (btn.tagName === 'A') {
-                            btn.removeAttribute('target');
-                            btn.target = '_self';
-                        }
-                        btn.click();
-                        return "clicked_text_match";
-                    } catch (e) {}
+                    if (enableAndClick(btn)) {
+                        return "clicked_continue_shopping_btn";
+                    }
                     if (form) {
                         try {
                             form.submit();
-                            return "submitted_form";
+                            return "submitted_continue_shopping_form";
                         } catch (e) {}
                     }
                 }
@@ -1671,6 +1866,17 @@ class BusinessPrimeScraper:
                 logger.info("Navigating with /ref=olp-opf-redir?aod=1&th=1 to open side panel for ASIN %s...", asin)
                 if self.open_direct_offers_panel(asin):
                     is_side_sheet = True
+
+            # If Amazon showed challenge/interstitial during side panel interaction, switch to SBO mode
+            if self.is_continue_shopping_page():
+                logger.info(
+                    f"Amazon Business 'Continue shopping' / 'I am human' screen detected when opening side panel for ASIN {asin}! "
+                    "Checking 'I am human' box, clicking 'Continue shopping', activating SBO mode and checking via sbo link..."
+                )
+                self.use_sbo_mode = True
+                qty1_url = f"{self.base_url}/dp/{asin}?th=1&qty=1&sbo=RZvfv%2F%2FHxDF%2BO5021pAnSA%3D%3D"
+                self.handle_continue_shopping_if_present(reopen_url=qty1_url)
+                return self._scrape_via_sbo_links(asin, max_quantity)
 
             if is_side_sheet:
                 return self._scrape_side_panel_offers(asin, max_quantity, main_seller=main_seller, main_price=main_price)

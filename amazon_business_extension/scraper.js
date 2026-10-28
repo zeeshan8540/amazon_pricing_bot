@@ -275,10 +275,33 @@
 
   function isContinueShoppingPage() {
     const bodyText = (document.body ? document.body.innerText || "" : "").toLowerCase();
+    if (bodyText.includes("check the box to continue") || bodyText.includes("i am human")) return true;
     if (bodyText.includes("click the button below to continue shopping")) return true;
-    if (bodyText.includes("continue shopping") && (bodyText.includes("click the button") || bodyText.length < 2500)) {
+    if (bodyText.includes("continue shopping") && (bodyText.includes("click the button") || bodyText.includes("check the box") || bodyText.length < 2500)) {
       return true;
     }
+    return false;
+  }
+
+  function checkIAmHumanCheckbox() {
+    try {
+      const cbs = document.querySelectorAll("input[type='checkbox'], [role='checkbox'], .a-checkbox input");
+      for (const cb of cbs) {
+        if (!cb.checked && cb.getAttribute('aria-checked') !== 'true') {
+          cb.click();
+          cb.checked = true;
+          return true;
+        }
+      }
+      const els = document.querySelectorAll("label, span, div, p");
+      for (const el of els) {
+        if ((el.textContent || "").toLowerCase().includes("human")) {
+          const cb = el.closest("label, div")?.querySelector("input[type='checkbox']") || el;
+          cb.click();
+          return true;
+        }
+      }
+    } catch (_e) {}
     return false;
   }
 
@@ -295,6 +318,7 @@
   }
 
   function clickContinueShoppingButton() {
+    checkIAmHumanCheckbox();
     const submitInputs = document.querySelectorAll(
       "input[type='submit'], button[type='submit'], .a-button-input, form button"
     );

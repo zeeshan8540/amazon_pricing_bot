@@ -38,6 +38,18 @@ class TestContinueShoppingSbo(unittest.TestCase):
         mock_body.text = "Amazon.com: Apple iPhone 15 Pro Max 256GB - Buy now"
         self.assertFalse(self.scraper.is_continue_shopping_page())
 
+        # 3. New challenge: Check the box to continue / I am human
+        mock_body.text = "Check the box to continue.\nI am human\nContinue shopping"
+        self.assertTrue(self.scraper.is_continue_shopping_page())
+
+    def test_click_continue_shopping_checks_i_am_human_box(self):
+        with patch.object(self.scraper, "_check_i_am_human_checkbox", return_value=True) as mock_check, \
+             patch("time.sleep"):
+            self.mock_driver.execute_script.return_value = "clicked_continue_shopping_btn"
+            res = self.scraper._click_continue_shopping_button()
+            self.assertTrue(res)
+            mock_check.assert_called_once()
+
     def test_handle_continue_shopping_if_present_and_home_redirect(self):
         # Setup: Page initially shows continue shopping interstitial
         is_interstitial_states = [True, False]
