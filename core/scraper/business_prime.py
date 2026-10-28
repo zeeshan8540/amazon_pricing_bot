@@ -1607,6 +1607,100 @@ class BusinessPrimeScraper:
         logger.info(f"Successfully scraped B2B Tiers via side panel: {result['b2b_tiers']}")
         return result
 
+    def _wait_and_extract_sbo_price(self, timeout: float = 2.5) -> Dict[str, Any]:
+        """
+        Immediately extracts price and seller as soon as the Buy Box price element appears in DOM,
+        eliminating arbitrary 5-10 second delays when navigating between SBO quantity links.
+        """
+        js_fast_price = r"""
+        return (() => {
+            const priceSel = [
+                '#corePrice_feature_div .a-price .a-offscreen',
+                '#corePriceDisplay_desktop_feature_div .a-price .a-offscreen',
+                '.priceToPay .a-offscreen',
+                '.apex-pricetopay-value .a-offscreen',
+                '#price_inside_buybox',
+                '#newBuyBoxPrice',
+                '#priceblock_ourprice',
+                '#priceblock_dealprice',
+                '.a-price .a-offscreen',
+                '.a-color-price'
+            ];
+            let priceRaw = null;
+            for (const sel of priceSel) {
+                const el = document.querySelector(sel);
+                if (el) {
+                    const t = (el.textContent || '').trim();
+                    if (t && /\d/.test(t)) {
+                        priceRaw = t;
+                        break;
+                    }
+                }
+            }
+
+            const merchantEl = document.querySelector('#merchant-info') ||
+                               document.querySelector('[offer-display-feature-name="desktop-merchant-info"]') ||
+                               document.querySelector('#tabular-buybox');
+            const merchant = merchantEl ? (merchantEl.textContent || '').replace(/\s+/g, ' ').trim() : null;
+
+            const directSellerEl = document.querySelector('#sellerProfileTriggerId') ||
+                                   document.querySelector('#merchant-info a[href*="seller"]') ||
+                                   document.querySelector('#merchant-info a[href*="/sp?"]') ||
+                                   document.querySelector('#merchant-info a') ||
+                                   document.querySelector('[tabular-attribute-name="Sold by"] a') ||
+                                   document.querySelector('[tabular-attribute-name="Sold by"] span');
+            const directSeller = directSellerEl ? (directSellerEl.textContent || '').replace(/\s+/g, ' ').trim() : null;
+
+            let isChallenge = false;
+            if (!priceRaw) {
+                const bodySnippet = (document.body ? document.body.innerText || '' : '').substring(0, 1500).toLowerCase();
+                if (bodySnippet.includes('check the box to continue') || bodySnippet.includes('i am human') || bodySnippet.includes('continue shopping')) {
+                    isChallenge = true;
+                }
+            }
+
+            return {
+                priceRaw,
+                merchant,
+                directSeller,
+                isChallenge
+            };
+        })();
+        """
+        start = time.time()
+        while time.time() - start < timeout:
+            try:
+                data = self.driver.execute_script(js_fast_price)
+                if data:
+                    if data.get("isChallenge"):
+                        return {"price": 0.0, "seller": "", "is_challenge": True}
+                    price_raw = str(data.get("priceRaw") or "")
+                    price_val = clean_price(price_raw)
+                    if price_val <= 0:
+                        price_val = money_to_float(price_raw) or 0.0
+                    if price_val > 0:
+                        seller = data.get("directSeller") or ""
+                        merchant = data.get("merchant") or ""
+                        if not seller and merchant:
+                            match = re.search(
+                                r"(?:sold\s+by|ships\s+from\s+and\s+sold\s+by)\s*:?[\s-]*(.+?)(?:\s+(?:and\s+)?(?:fulfilled\s+by|ships\s+from|seller\s+credentials|business\s+hour|return\s+policy|\.|\$))",
+                                merchant,
+                                flags=re.I,
+                            )
+                            seller = match.group(1) if match else merchant
+                        return {
+                            "price": price_val,
+                            "seller": clean_seller_name(seller),
+                            "is_challenge": False,
+                        }
+            except Exception:
+                pass
+            time.sleep(0.1)
+
+        fallback = self.extract_offer_data()
+        fallback["is_challenge"] = False
+        return fallback
+
     def _scrape_via_sbo_links(
         self, asin: str, max_quantity: int = 30, continue_btn=None
     ) -> Dict[str, Any]:
@@ -1639,21 +1733,23 @@ class BusinessPrimeScraper:
         logger.info(f"Navigating to Qty 1 direct link: {qty1_url}")
         try:
             self.driver.get(qty1_url)
-            WebDriverWait(self.driver, 15).until(
+            WebDriverWait(self.driver, 10).until(
                 EC.presence_of_element_located((By.TAG_NAME, "body"))
             )
         except Exception as nav_err:
             result["error_msg"] = f"Failed to navigate to direct Qty 1 link: {nav_err}"
             return result
-        time.sleep(1.8)
 
-        # Check if interstitial appeared after navigating to Qty 1 link
-        self.handle_continue_shopping_if_present(reopen_url=qty1_url)
+        # Immediately extract Qty 1 price as soon as DOM loads
+        qty1_offer = self._wait_and_extract_sbo_price(timeout=2.5)
+        if qty1_offer.get("is_challenge") or self.is_continue_shopping_page():
+            self.handle_continue_shopping_if_present(reopen_url=qty1_url)
+            qty1_offer = self._wait_and_extract_sbo_price(timeout=2.5)
 
         self.set_us_zip_code("77713")
 
         # Extract base offer from main screen Buy Box
-        main_data = self.extract_offer_data()
+        main_data = qty1_offer if qty1_offer.get("price", 0.0) > 0 else self.extract_offer_data()
         base_price = main_data.get("price", 0.0)
         base_seller = main_data.get("seller", "") or "Amazon"
 
@@ -1715,19 +1811,27 @@ class BusinessPrimeScraper:
         for qty in test_qtys:
             try:
                 self.ensure_valid_window()
+                # Fast debounce: open next link within 1 to 2 seconds
+                time.sleep(1.0)
+
                 qty_url = f"{self.base_url}/dp/{asin}?th=1&qty={qty}&sbo=RZvfv%2F%2FHxDF%2BO5021pAnSA%3D%3D"
                 self.driver.get(qty_url)
-                time.sleep(1.8)
 
-                # Check if interstitial continue button appeared at this quantity
-                self.handle_continue_shopping_if_present(reopen_url=qty_url)
+                # Immediately read price on that quantity as soon as page loads
+                offer_data = self._wait_and_extract_sbo_price(timeout=2.5)
+                if offer_data.get("is_challenge"):
+                    self.handle_continue_shopping_if_present(reopen_url=qty_url)
+                    offer_data = self._wait_and_extract_sbo_price(timeout=2.5)
 
-                offer_data = self.extract_offer_data()
                 price = offer_data.get("price", 0.0)
                 seller = offer_data.get("seller", "") or "Amazon"
 
                 if price <= 0.0:
-                    price = parse_base_price(self.driver.page_source)
+                    fallback_data = self.extract_offer_data()
+                    price = fallback_data.get("price", 0.0)
+                    seller = fallback_data.get("seller", "") or "Amazon"
+                    if price <= 0.0:
+                        price = parse_base_price(self.driver.page_source)
 
                 if price > 0:
                     observations.append({

@@ -36,6 +36,7 @@ class ChromeProfileSession:
             logger.info("No profile path configured. Starting a clean Chrome session.")
 
         # Optimization flags
+        chrome_options.page_load_strategy = "eager"
         chrome_options.add_argument("--disable-gpu")
         chrome_options.add_argument("--no-sandbox")
         chrome_options.add_argument("--disable-dev-shm-usage")
